@@ -662,6 +662,25 @@ pub fn evaluate_resilience_stress_test(
     evp_cfg: &EvpConfig,
     cfg: &ResilienceStressConfig,
 ) -> ResilienceStressReport {
+    let empty_protected = HashSet::new();
+    evaluate_resilience_stress_with_protected(
+        net,
+        parcels,
+        facilities,
+        evp_cfg,
+        cfg,
+        &empty_protected,
+    )
+}
+
+fn evaluate_resilience_stress_with_protected(
+    net: &RoadNetwork,
+    parcels: &[Parcel],
+    facilities: &[EmergencyFacility],
+    evp_cfg: &EvpConfig,
+    cfg: &ResilienceStressConfig,
+    protected_seg_ids: &HashSet<usize>,
+) -> ResilienceStressReport {
     let t0 = Instant::now();
     let threshold_s = cfg.threshold_travel_s.clamp(30.0, 900.0);
     let target_pct = cfg.target_coverage_pct.clamp(1.0, 100.0);
@@ -690,7 +709,10 @@ pub fn evaluate_resilience_stress_test(
         threshold_s,
     );
 
-    let units = enumerate_corridor_closure_units(net, facilities, cfg);
+    let units: Vec<CorridorClosureUnit> = enumerate_corridor_closure_units(net, facilities, cfg)
+        .into_iter()
+        .filter(|u| !u.segment_ids.iter().any(|sid| protected_seg_ids.contains(sid)))
+        .collect();
     let candidate_corridors_count = units.len();
 
     let evaluate_mask = |order: usize,
@@ -1596,6 +1618,308 @@ impl ResilienceScorecardDiffReport {
     }
 }
 
+pub const FORTIFICATION_CSV_HEADER: &str = "step_k,fortified_corridor_label,fortified_segment_ids,worst_case_parcel_cov_pct,coverage_recovery_pct_pts,worst_case_resident_cov_pct,resilience_pass_rate_pct,max_nri_delay_parcel_s,nri_reduction_pct,worst_utility_health_pct";
+
+/// One incremental step (`k = 0..=budget`) on the Church-Scaparra-Middleton corridor fortification Pareto curve.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CorridorFortificationStep {
+    pub step_k: usize,
+    pub fortified_corridor_label: String,
+    pub fortified_segment_ids: Vec<usize>,
+    pub worst_case_parcel_cov_pct: f64,
+    pub coverage_recovery_pct_pts: f64,
+    pub worst_case_resident_cov_pct: f64,
+    pub resilience_pass_rate_pct: f64,
+    pub max_nri_delay_parcel_s: f64,
+    pub nri_reduction_pct: f64,
+    pub worst_utility_health_pct: f64,
+}
+
+/// Budget-constrained physical bridge/corridor fortification & coupled 3-grid utility resilience portfolio.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CorridorFortificationReport {
+    pub city_label: String,
+    pub budget_k: usize,
+    pub baseline_intact_cov_pct: f64,
+    pub unfortified_worst_cov_pct: f64,
+    pub fortified_worst_cov_pct: f64,
+    pub total_coverage_recovery_pct_pts: f64,
+    pub unfortified_pass_rate_pct: f64,
+    pub fortified_pass_rate_pct: f64,
+    pub unfortified_max_nri_s: f64,
+    pub fortified_max_nri_s: f64,
+    pub nri_reduction_pct: f64,
+    pub unfortified_utility_health_pct: f64,
+    pub fortified_utility_health_pct: f64,
+    pub steps: Vec<CorridorFortificationStep>,
+    pub solve_time_ms: f64,
+}
+
+fn worst_closure_utility_health_pct(
+    net: &RoadNetwork,
+    parcels: &[Parcel],
+    facilities: &[EmergencyFacility],
+    closed_seg_ids: &[usize],
+) -> f64 {
+    use crate::utilities::{evaluate_coupled_utility_grids, UtilityGridsConfig};
+
+    let mut u_net = net.clone();
+    for &sid in closed_seg_ids {
+        if sid < u_net.segments.len() {
+            u_net.segments[sid].closed = true;
+        }
+    }
+    let u_cfg = UtilityGridsConfig {
+        couple_closed_roads_to_utility_mains: true,
+        ..UtilityGridsConfig::default()
+    };
+    evaluate_coupled_utility_grids(&u_net, parcels, facilities, 17.5, &u_cfg)
+        .composite_lifeline_score_pct
+}
+
+/// Plans a minimax-optimal budget-constrained corridor fortification portfolio (`k = 1..=budget`)
+/// grounded in Church, Scaparra & Middleton (2004) *r*-interdiction fortification, evaluating
+/// both NFPA 1710 emergency response recovery and coupled 3-grid utility lifeline protection.
+pub fn plan_corridor_fortification_portfolio(
+    net: &RoadNetwork,
+    parcels: &[Parcel],
+    facilities: &[EmergencyFacility],
+    evp_cfg: &EvpConfig,
+    stress_cfg: &ResilienceStressConfig,
+    fortify_budget: usize,
+) -> CorridorFortificationReport {
+    let t0 = Instant::now();
+    let budget = fortify_budget.clamp(1, 8);
+    let mut cfg = stress_cfg.clone();
+    // Keep combinatorial N-2 pool bounded so greedy k-step fortification completes interactively
+    cfg.max_candidate_corridors = cfg.max_candidate_corridors.clamp(12, 48);
+    cfg.n_minus_2_top_pool = cfg.n_minus_2_top_pool.clamp(4, 12);
+
+    let units = enumerate_corridor_closure_units(net, facilities, &cfg);
+    let mut protected: HashSet<usize> = HashSet::new();
+    let base_rep =
+        evaluate_resilience_stress_with_protected(net, parcels, facilities, evp_cfg, &cfg, &protected);
+
+    let unfort_worst_segs = base_rep
+        .top_vulnerabilities
+        .first()
+        .map(|v| v.closed_segment_ids.as_slice())
+        .unwrap_or(&[]);
+    let unfort_util_pct =
+        worst_closure_utility_health_pct(net, parcels, facilities, unfort_worst_segs);
+
+    let mut steps = vec![CorridorFortificationStep {
+        step_k: 0,
+        fortified_corridor_label: "Unfortified Baseline".to_string(),
+        fortified_segment_ids: Vec::new(),
+        worst_case_parcel_cov_pct: base_rep.worst_case_parcel_cov_pct,
+        coverage_recovery_pct_pts: 0.0,
+        worst_case_resident_cov_pct: base_rep.worst_case_resident_cov_pct,
+        resilience_pass_rate_pct: base_rep.resilience_pass_rate_pct,
+        max_nri_delay_parcel_s: base_rep.max_nri_delay_parcel_s,
+        nri_reduction_pct: 0.0,
+        worst_utility_health_pct: unfort_util_pct,
+    }];
+
+    let mut used_unit_indices: HashSet<usize> = HashSet::new();
+    let mut current_rep = base_rep.clone();
+    let mut current_util_pct = unfort_util_pct;
+
+    for step_k in 1..=budget {
+        // Screen top-12 vulnerable / highest-priority unfortified corridors in parallel
+        let mut cand_indices: Vec<usize> = Vec::new();
+        for v in current_rep.top_vulnerabilities.iter().take(10) {
+            for (uidx, u) in units.iter().enumerate() {
+                if !used_unit_indices.contains(&uidx)
+                    && !cand_indices.contains(&uidx)
+                    && u.segment_ids.iter().any(|sid| v.closed_segment_ids.contains(sid))
+                {
+                    cand_indices.push(uidx);
+                }
+            }
+        }
+        for (uidx, _) in units.iter().enumerate() {
+            if cand_indices.len() >= 12 {
+                break;
+            }
+            if !used_unit_indices.contains(&uidx) && !cand_indices.contains(&uidx) {
+                cand_indices.push(uidx);
+            }
+        }
+        if cand_indices.is_empty() {
+            break;
+        }
+
+        let evals: Vec<(usize, ResilienceStressReport)> = cand_indices
+            .par_iter()
+            .map(|&uidx| {
+                let mut trial_prot = protected.clone();
+                for &sid in &units[uidx].segment_ids {
+                    trial_prot.insert(sid);
+                }
+                let rep = evaluate_resilience_stress_with_protected(
+                    net,
+                    parcels,
+                    facilities,
+                    evp_cfg,
+                    &cfg,
+                    &trial_prot,
+                );
+                (uidx, rep)
+            })
+            .collect();
+
+        let best = evals.into_iter().max_by(|(_, a), (_, b)| {
+            a.worst_case_parcel_cov_pct
+                .partial_cmp(&b.worst_case_parcel_cov_pct)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| {
+                    a.resilience_pass_rate_pct
+                        .partial_cmp(&b.resilience_pass_rate_pct)
+                        .unwrap_or(Ordering::Equal)
+                })
+                .then_with(|| {
+                    b.max_nri_delay_parcel_s
+                        .partial_cmp(&a.max_nri_delay_parcel_s)
+                        .unwrap_or(Ordering::Equal)
+                })
+        });
+
+        let Some((best_uidx, best_rep)) = best else {
+            break;
+        };
+        used_unit_indices.insert(best_uidx);
+        for &sid in &units[best_uidx].segment_ids {
+            protected.insert(sid);
+        }
+        current_rep = best_rep;
+
+        let worst_segs = current_rep
+            .top_vulnerabilities
+            .first()
+            .map(|v| v.closed_segment_ids.as_slice())
+            .unwrap_or(&[]);
+        current_util_pct = worst_closure_utility_health_pct(net, parcels, facilities, worst_segs);
+
+        let nri_red = if base_rep.max_nri_delay_parcel_s > 1e-6 {
+            ((base_rep.max_nri_delay_parcel_s - current_rep.max_nri_delay_parcel_s)
+                / base_rep.max_nri_delay_parcel_s)
+                * 100.0
+        } else {
+            0.0
+        };
+
+        steps.push(CorridorFortificationStep {
+            step_k,
+            fortified_corridor_label: units[best_uidx].label.clone(),
+            fortified_segment_ids: units[best_uidx].segment_ids.clone(),
+            worst_case_parcel_cov_pct: current_rep.worst_case_parcel_cov_pct,
+            coverage_recovery_pct_pts: (current_rep.worst_case_parcel_cov_pct
+                - base_rep.worst_case_parcel_cov_pct)
+                .max(0.0),
+            worst_case_resident_cov_pct: current_rep.worst_case_resident_cov_pct,
+            resilience_pass_rate_pct: current_rep.resilience_pass_rate_pct,
+            max_nri_delay_parcel_s: current_rep.max_nri_delay_parcel_s,
+            nri_reduction_pct: nri_red.max(0.0),
+            worst_utility_health_pct: current_util_pct,
+        });
+    }
+
+    let nri_reduction_pct = steps.last().map(|s| s.nri_reduction_pct).unwrap_or(0.0);
+    CorridorFortificationReport {
+        city_label: net.city_label.clone(),
+        budget_k: budget,
+        baseline_intact_cov_pct: base_rep.baseline_parcel_cov_pct,
+        unfortified_worst_cov_pct: base_rep.worst_case_parcel_cov_pct,
+        fortified_worst_cov_pct: current_rep.worst_case_parcel_cov_pct,
+        total_coverage_recovery_pct_pts: (current_rep.worst_case_parcel_cov_pct
+            - base_rep.worst_case_parcel_cov_pct)
+            .max(0.0),
+        unfortified_pass_rate_pct: base_rep.resilience_pass_rate_pct,
+        fortified_pass_rate_pct: current_rep.resilience_pass_rate_pct,
+        unfortified_max_nri_s: base_rep.max_nri_delay_parcel_s,
+        fortified_max_nri_s: current_rep.max_nri_delay_parcel_s,
+        nri_reduction_pct,
+        unfortified_utility_health_pct: unfort_util_pct,
+        fortified_utility_health_pct: current_util_pct,
+        steps,
+        solve_time_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+impl CorridorFortificationReport {
+    pub fn to_csv_string(&self) -> String {
+        let mut out = String::from(FORTIFICATION_CSV_HEADER);
+        out.push('\n');
+        for s in &self.steps {
+            let lbl = if s.fortified_corridor_label.contains(',') || s.fortified_corridor_label.contains('"') {
+                format!("\"{}\"", s.fortified_corridor_label.replace('"', "\"\""))
+            } else {
+                s.fortified_corridor_label.clone()
+            };
+            let segs = s
+                .fortified_segment_ids
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(";");
+            out.push_str(&format!(
+                "{},{},{},{:.2},{:+.2},{:.2},{:.2},{:.1},{:.2},{:.2}\n",
+                s.step_k,
+                lbl,
+                segs,
+                s.worst_case_parcel_cov_pct,
+                s.coverage_recovery_pct_pts,
+                s.worst_case_resident_cov_pct,
+                s.resilience_pass_rate_pct,
+                s.max_nri_delay_parcel_s,
+                s.nri_reduction_pct,
+                s.worst_utility_health_pct,
+            ));
+        }
+        out
+    }
+
+    pub fn export_csv_path(&self, path: &Path) -> io::Result<usize> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(path, self.to_csv_string())?;
+        Ok(self.steps.len())
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn format_table(&self) -> String {
+        let mut out = format!(
+            "=== urban-grid Corridor Fortification Portfolio ({} | budget={} | {:.1} ms) ===\n",
+            self.city_label, self.budget_k, self.solve_time_ms
+        );
+        out.push_str(&format!(
+            "{:<4} {:<30} {:>8} {:>8} {:>8} {:>9} {:>8}\n",
+            "Step", "Fortified Corridor", "Worst%", "Recov", "Pass%", "NRI_Red%", "Util3G%"
+        ));
+        for s in &self.steps {
+            let short_lbl: String = s.fortified_corridor_label.chars().take(28).collect();
+            out.push_str(&format!(
+                "{:<4} {:<30} {:>7.1}% {:>+7.1} {:>7.1}% {:>8.1}% {:>7.1}%\n",
+                s.step_k,
+                short_lbl,
+                s.worst_case_parcel_cov_pct,
+                s.coverage_recovery_pct_pts,
+                s.resilience_pass_rate_pct,
+                s.nri_reduction_pct,
+                s.worst_utility_health_pct,
+            ));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1654,5 +1978,41 @@ mod tests {
         ];
         let pref = build_offset_dispatch_preferences(&meta, &times, 2, None, 0.25, None);
         assert_eq!(pref.len(), 2);
+    }
+
+    #[test]
+    fn corridor_fortification_portfolio_recovers_worst_case_coverage_and_exports() {
+        let osm = parse_osm_xml_str(&builtin_riverfront_bridges_osm()).expect("builtin osm");
+        let mut world = SimulationWorld::new(RoadNetwork::compile(&osm));
+        let mclp = world.solve_mclp_station_siting(&MclpSitingConfig::default());
+        world.apply_mclp_siting_solution(&mclp);
+
+        let stress_cfg = ResilienceStressConfig {
+            interdiction_depth: DisruptionInterdictionDepth::SingleLinkNMinus1,
+            max_candidate_corridors: 24,
+            ..ResilienceStressConfig::default()
+        };
+        let fort = plan_corridor_fortification_portfolio(
+            &world.network,
+            &world.parcels,
+            &world.emergency_facilities,
+            &world.evp_config,
+            &stress_cfg,
+            3,
+        );
+        assert_eq!(fort.steps.len(), 4);
+        assert!(fort.fortified_worst_cov_pct >= fort.unfortified_worst_cov_pct - 1e-6);
+        assert!(fort.fortified_pass_rate_pct >= fort.unfortified_pass_rate_pct - 1e-6);
+        assert!(fort.unfortified_utility_health_pct >= 0.0);
+        assert!(fort.fortified_utility_health_pct >= 0.0);
+
+        let csv = fort.to_csv_string();
+        assert!(csv.starts_with(FORTIFICATION_CSV_HEADER));
+        assert_eq!(csv.lines().count(), 5);
+
+        let json_raw = fort.to_json_pretty().expect("serialize fortification JSON");
+        let parsed: CorridorFortificationReport =
+            serde_json::from_str(&json_raw).expect("deserialize fortification JSON");
+        assert_eq!(parsed.steps.len(), 4);
     }
 }

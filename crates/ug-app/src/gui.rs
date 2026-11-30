@@ -58,8 +58,9 @@ use ug_core::{
     MclpOptimizationReport, MclpSitingConfig, MedevacAvionicsRegime, RedistrictingConfig,
     RotorcraftAirframeClass, RedistrictingObjectiveMode, RedistrictingReport, MclpWeightingMode,
     SitingObjectiveModel, BridgeStructuralArchetype, BuriedPipeMaterialClass,
-    PipelineFragilityLaw, ResilienceScorecardDiffReport, ResilienceStressConfig,
-    ResilienceStressReport, evaluate_multi_scenario_resilience_diff,
+    PipelineFragilityLaw, CorridorFortificationReport, ResilienceScorecardDiffReport,
+    ResilienceStressConfig, ResilienceStressReport, evaluate_multi_scenario_resilience_diff,
+    plan_corridor_fortification_portfolio,
     sample_ala_hazus_pgv_curves, sample_hazus_restoration_curves, SeismicMonteCarloReport,
     SeismicScenarioConfig, pack_agents_into, pack_road_quads_into, parse_osm_xml_str, ControlMode,
     GpuCameraUniform, BoardingFareMode, BusCoachSpec, GpuAgentInstance, GpuPlumeComputeUniform,
@@ -500,12 +501,17 @@ pub struct UrbanGridGuiApp {
     latest_resilience_diff_report: Option<ResilienceScorecardDiffReport>,
     resilience_diff_csv_path: String,
     resilience_diff_json_path: String,
+    fortify_budget_k: usize,
+    latest_fortification_report: Option<CorridorFortificationReport>,
+    fortification_csv_path: String,
+    fortification_json_path: String,
     screen: GuiScreen,
     resilience_cat_filter: ResilienceCategoryFilter,
     hub_search_query: String,
     command_palette_open: bool,
     command_palette_just_opened: bool,
     command_palette_query: String,
+    command_palette_cursor: usize,
     show_cad_toolbar: bool,
     gpu_recycle_pool: Arc<Mutex<(Vec<GpuRoadQuadInstance>, Vec<GpuAgentInstance>)>>,
 }
@@ -690,12 +696,17 @@ impl UrbanGridGuiApp {
             latest_resilience_diff_report: None,
             resilience_diff_csv_path: "exports/resilience_scorecard_diff.csv".to_string(),
             resilience_diff_json_path: "exports/resilience_scorecard_diff.json".to_string(),
+            fortify_budget_k: 3,
+            latest_fortification_report: None,
+            fortification_csv_path: "exports/corridor_fortification.csv".to_string(),
+            fortification_json_path: "exports/corridor_fortification.json".to_string(),
             screen: GuiScreen::MainEntranceHub,
             resilience_cat_filter: ResilienceCategoryFilter::All17,
             hub_search_query: String::new(),
             command_palette_open: false,
             command_palette_just_opened: false,
             command_palette_query: String::new(),
+            command_palette_cursor: 0,
             show_cad_toolbar: true,
             gpu_recycle_pool: Arc::new(Mutex::new((
                 Vec::with_capacity(16_384),
@@ -999,9 +1010,13 @@ impl UrbanGridGuiApp {
             return;
         }
         let mut keep_open = true;
-        let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
-        let mut first_match: Option<(DockTab, Option<StressSubMode>, HeatmapLayer, ViewportTool)> =
-            None;
+        let (enter_pressed, down_pressed, up_pressed) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::ArrowUp),
+            )
+        });
         let mut activated: Option<(DockTab, Option<StressSubMode>, HeatmapLayer, ViewportTool)> =
             None;
         egui::Window::new("Quick-Jump Module & Scenario Palette (Ctrl+K)")
@@ -1021,12 +1036,18 @@ impl UrbanGridGuiApp {
                     if self.command_palette_just_opened {
                         resp.request_focus();
                         self.command_palette_just_opened = false;
+                        self.command_palette_cursor = 0;
+                    }
+                    if resp.changed() {
+                        self.command_palette_cursor = 0;
                     }
                     if ui.small_button("Clear").clicked() {
                         self.command_palette_query.clear();
+                        self.command_palette_cursor = 0;
                         resp.request_focus();
                     }
                 });
+                ui.small("Up/Down arrows + Enter to launch, Esc to dismiss.");
                 ui.separator();
 
                 let q = self.command_palette_query.trim().to_ascii_lowercase();
@@ -1037,7 +1058,7 @@ impl UrbanGridGuiApp {
                     Option<StressSubMode>,
                     HeatmapLayer,
                     ViewportTool,
-                ); 27] = [
+                ); 29] = [
                     (
                         "Traffic & Signals",
                         "Signal Control, Max-Pressure & EVP Green-Wave Preemption",
@@ -1254,43 +1275,87 @@ impl UrbanGridGuiApp {
                         HeatmapLayer::EmergencyResponse4Min,
                         ViewportTool::Inspect,
                     ),
+                    (
+                        "Corridor Fortification",
+                        "Church-Scaparra-Middleton Budget-K Bridge Hardening & 3-Grid Lifeline Recovery",
+                        DockTab::ResilienceStress,
+                        Some(StressSubMode::DeterministicCutSets),
+                        HeatmapLayer::EmergencyResponse4Min,
+                        ViewportTool::ToggleClosure,
+                    ),
+                    (
+                        "3-Grid Coupled Utility Audit",
+                        "Electric DistFlow, 20-psi Fire Hydrants, Sewer d/D & Backup Microgrids",
+                        DockTab::UtilityGrids,
+                        None,
+                        HeatmapLayer::UtilityLifelines,
+                        ViewportTool::Inspect,
+                    ),
                 ];
+
+                let filtered: Vec<_> = entries
+                    .iter()
+                    .filter(|(badge, desc, _, _, _, _)| {
+                        q.is_empty()
+                            || badge.to_ascii_lowercase().contains(&q)
+                            || desc.to_ascii_lowercase().contains(&q)
+                    })
+                    .collect();
+
+                if !filtered.is_empty() {
+                    if self.command_palette_cursor >= filtered.len() {
+                        self.command_palette_cursor = 0;
+                    }
+                    if down_pressed {
+                        self.command_palette_cursor =
+                            (self.command_palette_cursor + 1) % filtered.len();
+                    }
+                    if up_pressed {
+                        self.command_palette_cursor =
+                            (self.command_palette_cursor + filtered.len() - 1) % filtered.len();
+                    }
+                } else {
+                    self.command_palette_cursor = 0;
+                }
 
                 egui::ScrollArea::vertical()
                     .max_height(340.0)
                     .show(ui, |ui| {
-                        for (badge, desc, tab, sm, lyr, tl) in entries {
-                            if !q.is_empty()
-                                && !badge.to_ascii_lowercase().contains(&q)
-                                && !desc.to_ascii_lowercase().contains(&q)
-                            {
-                                continue;
-                            }
-                            if first_match.is_none() {
-                                first_match = Some((tab, sm, lyr, tl));
-                            }
+                        for (idx, (badge, desc, tab, sm, lyr, tl)) in filtered.iter().enumerate() {
+                            let is_cur = idx == self.command_palette_cursor;
                             ui.horizontal(|ui| {
                                 if ui
-                                    .button(
+                                    .selectable_label(
+                                        is_cur,
                                         egui::RichText::new(format!("[{badge}]"))
                                             .monospace()
-                                            .color(Color32::from_rgb(56, 189, 248)),
+                                            .color(if is_cur {
+                                                Color32::from_rgb(52, 211, 153)
+                                            } else {
+                                                Color32::from_rgb(56, 189, 248)
+                                            }),
                                     )
                                     .clicked()
                                 {
-                                    activated = Some((tab, sm, lyr, tl));
+                                    activated = Some((*tab, *sm, *lyr, *tl));
                                 }
-                                ui.label(desc);
+                                ui.label(*desc);
                             });
                         }
-                        if first_match.is_none() {
+                        if filtered.is_empty() {
                             ui.weak("No matching modules or scenarios.");
                         }
                     });
+
+                if enter_pressed {
+                    if let Some((_, _, tab, sm, lyr, tl)) =
+                        filtered.get(self.command_palette_cursor)
+                    {
+                        activated = Some((*tab, *sm, *lyr, *tl));
+                    }
+                }
             });
-        if let Some((tab, sm, lyr, tl)) =
-            activated.or_else(|| if enter_pressed { first_match } else { None })
-        {
+        if let Some((tab, sm, lyr, tl)) = activated {
             self.enter_workbench(tab, sm, lyr, tl);
         } else if !keep_open {
             self.command_palette_open = false;
@@ -5200,6 +5265,111 @@ Click name to pan camera",
                                     }
                                 }
                             }
+                        }
+
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(
+                                "Corridor Fortification & Utility Hardening Portfolio (Church-Scaparra-Middleton)",
+                            )
+                            .strong(),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Slider::new(&mut self.fortify_budget_k, 1..=6)
+                                    .text("Fortify Budget (K)"),
+                            );
+                            if ui
+                                .button(
+                                    egui::RichText::new("Plan Fortification")
+                                        .strong()
+                                        .color(Color32::from_rgb(56, 189, 248)),
+                                )
+                                .clicked()
+                            {
+                                let fort = plan_corridor_fortification_portfolio(
+                                    &self.world.network,
+                                    &self.world.parcels,
+                                    &self.world.emergency_facilities,
+                                    &self.world.evp_config,
+                                    &self.stress_cfg,
+                                    self.fortify_budget_k,
+                                );
+                                self.set_io_ok(format!(
+                                    "Fortified K={}: worst cov {:.1}% -> {:.1}% | 3-grid utility {:.1}% -> {:.1}% ({:.1} ms)",
+                                    fort.budget_k,
+                                    fort.unfortified_worst_cov_pct,
+                                    fort.fortified_worst_cov_pct,
+                                    fort.unfortified_utility_health_pct,
+                                    fort.fortified_utility_health_pct,
+                                    fort.solve_time_ms
+                                ));
+                                self.latest_fortification_report = Some(fort);
+                            }
+                        });
+                        if let Some(fort) = self.latest_fortification_report.clone() {
+                            ui.monospace(format!(
+                                "Worst Cov: {:.1}% -> {:.1}% (+{:.1} pts) | Pass: {:.1}% -> {:.1}% | Util3G: {:.1}% -> {:.1}%",
+                                fort.unfortified_worst_cov_pct,
+                                fort.fortified_worst_cov_pct,
+                                fort.total_coverage_recovery_pct_pts,
+                                fort.unfortified_pass_rate_pct,
+                                fort.fortified_pass_rate_pct,
+                                fort.unfortified_utility_health_pct,
+                                fort.fortified_utility_health_pct
+                            ));
+                            egui::Grid::new("gui_fortification_grid")
+                                .striped(true)
+                                .spacing([6.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.strong("K");
+                                    ui.strong("Fortified Corridor");
+                                    ui.strong("Worst%");
+                                    ui.strong("Recov");
+                                    ui.strong("NRI-Red%");
+                                    ui.strong("Util3G%");
+                                    ui.end_row();
+                                    for step in &fort.steps {
+                                        ui.monospace(format!("{}", step.step_k));
+                                        let short_lbl: String =
+                                            step.fortified_corridor_label.chars().take(20).collect();
+                                        ui.label(short_lbl)
+                                            .on_hover_text(&step.fortified_corridor_label);
+                                        ui.monospace(format!("{:.1}%", step.worst_case_parcel_cov_pct));
+                                        ui.monospace(format!("{:+.1}", step.coverage_recovery_pct_pts));
+                                        ui.monospace(format!("{:.1}%", step.nri_reduction_pct));
+                                        ui.monospace(format!("{:.1}%", step.worst_utility_health_pct));
+                                        ui.end_row();
+                                    }
+                                });
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Export Fortify CSV").clicked() {
+                                    match fort.export_csv_path(Path::new(&self.fortification_csv_path)) {
+                                        Ok(n) => self.set_io_ok(format!(
+                                            "Exported {n} fortification rows -> {}",
+                                            self.fortification_csv_path
+                                        )),
+                                        Err(e) => self.set_io_err(format!("Fortify CSV failed: {e}")),
+                                    }
+                                }
+                                if ui.small_button("Export Fortify JSON").clicked() {
+                                    let p = Path::new(&self.fortification_json_path);
+                                    if let Some(par) = p.parent() {
+                                        if !par.as_os_str().is_empty() {
+                                            let _ = std::fs::create_dir_all(par);
+                                        }
+                                    }
+                                    match fort.to_json_pretty().and_then(|j| {
+                                        std::fs::write(p, j).map_err(serde_json::Error::io)
+                                    }) {
+                                        Ok(()) => self.set_io_ok(format!(
+                                            "Exported fortification JSON -> {}",
+                                            self.fortification_json_path
+                                        )),
+                                        Err(e) => self.set_io_err(format!("Fortify JSON failed: {e}")),
+                                    }
+                                }
+                            });
                         }
                         }
                         StressSubMode::SeismicMonteCarlo => {
@@ -13695,6 +13865,36 @@ mod tests {
             ViewportTool::Inspect,
         );
         assert!(app.tab == DockTab::BatchSweep);
+        assert!(!app.command_palette_open);
+    }
+
+    #[test]
+    fn command_palette_arrow_keys_move_cursor_and_select_fortification() {
+        let osm = parse_osm_xml_str(&builtin_riverfront_bridges_osm()).expect("builtin osm");
+        let world = SimulationWorld::new(RoadNetwork::compile(&osm));
+        let mut app = UrbanGridGuiApp::new_with_wgpu_state(None, world);
+        app.command_palette_open = true;
+        app.command_palette_query = "fortification".to_string();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    EguiVec2::new(1400.0, 900.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |c| app.ui_step(c),
+        );
+        assert!(app.tab == DockTab::ResilienceStress);
+        assert!(app.stress_sub_mode == StressSubMode::DeterministicCutSets);
         assert!(!app.command_palette_open);
     }
 }

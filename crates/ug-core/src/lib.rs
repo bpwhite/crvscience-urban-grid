@@ -215,10 +215,12 @@ pub use seismic_mc::{
 };
 pub use resilience::{
     enumerate_corridor_closure_units, evaluate_multi_scenario_resilience_diff,
-    evaluate_resilience_stress_test, solve_robust_mclp_under_disruptions, CorridorClosureUnit,
-    CorridorDisruptionOutcome, DisruptionInterdictionDepth, ResilienceScorecardDiffReport,
-    ResilienceStressConfig, ResilienceStressReport, ScenarioResilienceScorecardRow,
-    RESILIENCE_CSV_HEADER, RESILIENCE_DIFF_CSV_HEADER,
+    evaluate_resilience_stress_test, plan_corridor_fortification_portfolio,
+    solve_robust_mclp_under_disruptions, CorridorClosureUnit, CorridorDisruptionOutcome,
+    CorridorFortificationReport, CorridorFortificationStep, DisruptionInterdictionDepth,
+    ResilienceScorecardDiffReport, ResilienceStressConfig, ResilienceStressReport,
+    ScenarioResilienceScorecardRow, FORTIFICATION_CSV_HEADER, RESILIENCE_CSV_HEADER,
+    RESILIENCE_DIFF_CSV_HEADER,
 };
 pub use persistence::{
     PersistenceError, ScenarioSnapshot, TelemetrySampleRow, TelemetryTimeSeriesRecorder,

@@ -32,6 +32,7 @@ use ug_core::{
     builtin_harbor_peninsula_osm, builtin_metropolis_50k_osm, builtin_radial_ring_plazas_osm,
     builtin_riverfront_bridges_osm, builtin_roundabout_osm,
     evaluate_multi_scenario_resilience_diff, load_osm_path, parse_osm_xml_str,
+    plan_corridor_fortification_portfolio,
     BatchExperimentConfig, BusynessModel, DisruptionInterdictionDepth, DiurnalDispatchRegime,
     DiurnalProfileConfig, DiurnalWindowPreset, HypercubeConfig, HypercubeQueueDiscipline,
     MclpSitingConfig, RedistrictingConfig, RedistrictingObjectiveMode,
@@ -416,6 +417,13 @@ enum Commands {
         harden_mclp: bool,
         #[arg(long, default_value_t = true)]
         n_minus_2: bool,
+        /// Optional physical corridor fortification budget (1..=8) to plan minimax bridge/arterial hardening
+        #[arg(long, default_value_t = 0)]
+        fortify_budget: usize,
+        #[arg(long)]
+        fortify_csv: Option<PathBuf>,
+        #[arg(long)]
+        fortify_json: Option<PathBuf>,
         #[arg(long)]
         csv_out: Option<PathBuf>,
         #[arg(long)]
@@ -1489,6 +1497,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             auto_site_mclp,
             harden_mclp,
             n_minus_2,
+            fortify_budget,
+            fortify_csv,
+            fortify_json,
             csv_out,
             json_out,
         } => {
@@ -1565,6 +1576,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 fs::write(jout, serde_json::to_string_pretty(&rep)?)?;
+            }
+            if fortify_budget > 0 {
+                let fort = plan_corridor_fortification_portfolio(
+                    &world.network,
+                    &world.parcels,
+                    &world.emergency_facilities,
+                    &world.evp_config,
+                    &stress_cfg,
+                    fortify_budget,
+                );
+                print!("{}", fort.format_table());
+                println!(
+                    "  Worst-Case 3-Grid Utility Health: {:.1}% -> {:.1}% (+{:.1} pts)",
+                    fort.unfortified_utility_health_pct,
+                    fort.fortified_utility_health_pct,
+                    fort.fortified_utility_health_pct - fort.unfortified_utility_health_pct
+                );
+                if let Some(fcsv) = fortify_csv {
+                    let n = fort.export_csv_path(&fcsv)?;
+                    println!("Exported {n} fortification steps -> {:?}", fcsv);
+                }
+                if let Some(fjson) = fortify_json {
+                    if let Some(parent) = fjson.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent)?;
+                        }
+                    }
+                    fs::write(fjson, fort.to_json_pretty()?)?;
+                }
             }
         }
         Commands::SeismicMc {
@@ -3791,6 +3831,36 @@ mod tests {
                 assert!((seconds - 45.0).abs() < 1e-9);
                 assert_eq!(csv_out, Some(PathBuf::from("exports/resilience_diff.csv")));
                 assert_eq!(json_out, Some(PathBuf::from("exports/resilience_diff.json")));
+            }
+            other => panic!("Unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_stress_test_fortify_flags() {
+        let cli = Cli::try_parse_from([
+            "urban-grid",
+            "stress-test",
+            "--scenario",
+            "riverfront-bridges",
+            "--fortify-budget",
+            "3",
+            "--fortify-csv",
+            "exports/fortify.csv",
+            "--fortify-json",
+            "exports/fortify.json",
+        ])
+        .expect("CLI parse must succeed");
+        match cli.command {
+            Some(Commands::StressTest {
+                fortify_budget,
+                fortify_csv,
+                fortify_json,
+                ..
+            }) => {
+                assert_eq!(fortify_budget, 3);
+                assert_eq!(fortify_csv, Some(PathBuf::from("exports/fortify.csv")));
+                assert_eq!(fortify_json, Some(PathBuf::from("exports/fortify.json")));
             }
             other => panic!("Unexpected command: {other:?}"),
         }
