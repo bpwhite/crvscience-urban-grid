@@ -31,6 +31,9 @@ cargo test --workspace --release
 # Run arterial bridge closure stress-test with budget-K corridor fortification & 3-grid utility protection
 cargo run --release -- stress-test --scenario riverfront-bridges --fortify-budget 3 --fortify-csv exports/corridor_fortification.csv --fortify-json exports/corridor_fortification.json
 
+# Run 24-hour solar PV duck-curve, EV evening ramp & N-1 substation microgrid cascade audit
+cargo run --release -- utilities --scenario riverfront-bridges --sweep-24h --solar-pct 45 --ev-pct 35 --diurnal-csv-out exports/utility_24h_duck_curve.csv --contingency-csv-out exports/utility_n1_substation_audit.csv --json-out exports/utility_24h_n1_audit.json
+
 # Launch the interactive 120+ FPS egui + wgpu desktop workbench
 cargo run --release
 
@@ -48,7 +51,8 @@ Core CLI subcommands: `gui`, `tui`, `simulate`, `compare`, `batch`, `resilience-
 
 ## Scientific Accuracy & Validation Metrics
 
-- **Workspace Verification**: `cargo test --workspace --release` (`67 passed; 0 failed`: `53` `ug-core` unit tests, `3` `headless_validation` benchmarks, `11` `ug-app` unit/GUI tests; `#![forbid(unsafe_code)]` core with `0` non-test `.unwrap()` calls).
+- **Workspace Verification**: `cargo test --workspace --release` (`69 passed; 0 failed`: `54` `ug-core` unit tests, `3` `headless_validation` benchmarks, `12` `ug-app` unit/GUI tests; `#![forbid(unsafe_code)]` core with `0` non-test `.unwrap()` calls).
+- **24h Duck-Curve & N-1 Substation Microgrid Audit (`utilities.rs`, `Utilities` & `Ctrl+K`)**: `evaluate_utility_24h_and_contingency_audit` sweeps 24-hour coupled solar PV duck-curve / EV charging ramps, 20-psi fire-hydrant pressure, and EPA RDII sewer `d/D` alongside exhaustive N-1 substation trip cascades (grid-only vs. microgrid/diesel backup recovery) with CLI (`utilities --sweep-24h --diurnal-csv-out --contingency-csv-out --json-out`), GUI **24h Duck-Curve & N-1** panel, and `Ctrl+K` quick-jump execution.
 - **Corridor Fortification & Palette Navigation (`resilience.rs`, `gui.rs`)**: `plan_corridor_fortification_portfolio` implements Church-Scaparra-Middleton budget-`K` bridge/arterial hardening coupled with 3-grid utility lifeline protection (`stress-test --fortify-budget` CLI/CSV/JSON + `N-1/N-2` GUI panel), and `Ctrl+K` Command Palette adds `ArrowUp`/`ArrowDown` cursor selection.
 - **Active-Graph 15-Min Routing & Acoustic Noise (`environment.rs`)**: Routes parcel 15-minute accessibility strictly across open road/bridge links (`!seg.closed`), lowering `access_15min_pct` cleanly when all river bridges close; corridor `noise_dba` scales physically with open lane density, fleet heavy mix, and rolling speed `(v_kph / 35)^2.4`.
 - **Multi-Siren Yielding & Plume/Shader Fidelity (`emergency.rs`, `traffic.rs`, `plume_compute.wgsl`, `urban_viewport.wgsl`)**: Stores multiple sirens per segment (`Vec<Vec<f64>>`), caps yielding braking per step (`<= idm.hard_decel_mps2`), scales 2D stencil diffusion by `dt / dx^2` (CFL-clamped), zeroes wind drift on `AgentDensity`, derives GPU iso-contours directly from float32 scalar fields, and decouples vehicle LOD `px_radius` from `halo_scale`.

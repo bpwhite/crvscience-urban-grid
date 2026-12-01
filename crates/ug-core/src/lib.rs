@@ -248,11 +248,13 @@ pub use transit_gtfs::{
     GtfsError, TransitGtfsSystem, TransitRoute, TransitStop, TransitTelemetrySnapshot,
 };
 pub use utilities::{
-    evaluate_coupled_utility_grids, hazen_williams_head_loss_m, manning_circular_pipe_d_over_d,
-    manning_full_pipe_capacity_m3_s, ElectricalGridSummary, UtilityAssetKind,
-    UtilityFacilityNode, UtilityGridsConfig, UtilityGridsReport, UtilityHeatmapSublayer,
-    UtilityJunctionTelemetry, WastewaterGridSummary, WaterGridSummary,
-    MIN_FIRE_FLOW_RESIDUAL_PSI, PSI_PER_METER_H2O, UTILITY_NODE_CSV_HEADER,
+    evaluate_coupled_utility_grids, evaluate_utility_24h_and_contingency_audit,
+    hazen_williams_head_loss_m, manning_circular_pipe_d_over_d, manning_full_pipe_capacity_m3_s,
+    ElectricalGridSummary, SubstationContingencyRow, Utility24hAndContingencyReport,
+    UtilityAssetKind, UtilityDiurnalHourRow, UtilityFacilityNode, UtilityGridsConfig,
+    UtilityGridsReport, UtilityHeatmapSublayer, UtilityJunctionTelemetry, WastewaterGridSummary,
+    WaterGridSummary, MIN_FIRE_FLOW_RESIDUAL_PSI, PSI_PER_METER_H2O,
+    UTILITY_CONTINGENCY_CSV_HEADER, UTILITY_DIURNAL_CSV_HEADER, UTILITY_NODE_CSV_HEADER,
 };
 pub use warning_mobilization::{
     compute_siren_spl_dbc, evaluate_padm_mobilization_cdf, run_warning_mobilization_monte_carlo,

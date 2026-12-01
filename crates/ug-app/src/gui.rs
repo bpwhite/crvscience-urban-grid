@@ -68,7 +68,8 @@ use ug_core::{
     HeatmapLayer, adjust_segment_lane_count, convert_junction_to_roundabout, draw_road_segment,
     hit_test_junction, hit_test_segment, preview_draw_snap, MpPhaseId, NewRoadSpec,
     PlumePhysicsParams, RoadNetwork, SimulationWorld, SnapTarget, UtilityAssetKind,
-    UtilityHeatmapSublayer, Vec2 as WorldVec2, ZoneCode,
+    Utility24hAndContingencyReport, UtilityHeatmapSublayer, Vec2 as WorldVec2, ZoneCode,
+    evaluate_utility_24h_and_contingency_audit,
 };
 
 const FIXED_PHYSICS_DT: f64 = 1.0 / 60.0;
@@ -403,6 +404,10 @@ pub struct UrbanGridGuiApp {
     diurnal_hourly_csv_path: String,
     diurnal_table_csv_path: String,
     utility_csv_path: String,
+    latest_utility_24h_report: Option<Utility24hAndContingencyReport>,
+    utility_diurnal_csv_path: String,
+    utility_contingency_csv_path: String,
+    utility_json_path: String,
     stress_sub_mode: StressSubMode,
     stress_cfg: ResilienceStressConfig,
     latest_stress_report: Option<ResilienceStressReport>,
@@ -593,6 +598,10 @@ impl UrbanGridGuiApp {
             diurnal_hourly_csv_path: "exports/diurnal_24hr_profile.csv".to_string(),
             diurnal_table_csv_path: "exports/diurnal_peak_offpeak_run_cards.csv".to_string(),
             utility_csv_path: "exports/utility_lifelines_telemetry.csv".to_string(),
+            latest_utility_24h_report: None,
+            utility_diurnal_csv_path: "exports/utility_24h_duck_curve.csv".to_string(),
+            utility_contingency_csv_path: "exports/utility_n1_substation_audit.csv".to_string(),
+            utility_json_path: "exports/utility_24h_n1_audit.json".to_string(),
             stress_sub_mode: StressSubMode::SeismicMonteCarlo,
             stress_cfg: ResilienceStressConfig::default(),
             latest_stress_report: None,
@@ -1017,7 +1026,7 @@ impl UrbanGridGuiApp {
                 i.key_pressed(egui::Key::ArrowUp),
             )
         });
-        let mut activated: Option<(DockTab, Option<StressSubMode>, HeatmapLayer, ViewportTool)> =
+        let mut activated: Option<(bool, DockTab, Option<StressSubMode>, HeatmapLayer, ViewportTool)> =
             None;
         egui::Window::new("Quick-Jump Module & Scenario Palette (Ctrl+K)")
             .open(&mut keep_open)
@@ -1058,7 +1067,7 @@ impl UrbanGridGuiApp {
                     Option<StressSubMode>,
                     HeatmapLayer,
                     ViewportTool,
-                ); 29] = [
+                ); 30] = [
                     (
                         "Traffic & Signals",
                         "Signal Control, Max-Pressure & EVP Green-Wave Preemption",
@@ -1291,6 +1300,14 @@ impl UrbanGridGuiApp {
                         HeatmapLayer::UtilityLifelines,
                         ViewportTool::Inspect,
                     ),
+                    (
+                        "24h Utility Duck-Curve & N-1",
+                        "24-Hour Solar PV Duck-Curve, EV Ramp & N-1 Substation Microgrid Audit",
+                        DockTab::UtilityGrids,
+                        None,
+                        HeatmapLayer::UtilityLifelines,
+                        ViewportTool::Inspect,
+                    ),
                 ];
 
                 let filtered: Vec<_> = entries
@@ -1337,7 +1354,13 @@ impl UrbanGridGuiApp {
                                     )
                                     .clicked()
                                 {
-                                    activated = Some((*tab, *sm, *lyr, *tl));
+                                    activated = Some((
+                                        *badge == "24h Utility Duck-Curve & N-1",
+                                        *tab,
+                                        *sm,
+                                        *lyr,
+                                        *tl,
+                                    ));
                                 }
                                 ui.label(*desc);
                             });
@@ -1348,15 +1371,37 @@ impl UrbanGridGuiApp {
                     });
 
                 if enter_pressed {
-                    if let Some((_, _, tab, sm, lyr, tl)) =
+                    if let Some((badge, _, tab, sm, lyr, tl)) =
                         filtered.get(self.command_palette_cursor)
                     {
-                        activated = Some((*tab, *sm, *lyr, *tl));
+                        activated = Some((
+                            *badge == "24h Utility Duck-Curve & N-1",
+                            *tab,
+                            *sm,
+                            *lyr,
+                            *tl,
+                        ));
                     }
                 }
             });
-        if let Some((tab, sm, lyr, tl)) = activated {
+        if let Some((run_util_24h, tab, sm, lyr, tl)) = activated {
             self.enter_workbench(tab, sm, lyr, tl);
+            if run_util_24h {
+                let ucfg = self.world.utility_config.clone();
+                let audit = evaluate_utility_24h_and_contingency_audit(
+                    &self.world.network,
+                    &self.world.parcels,
+                    &self.world.emergency_facilities,
+                    &ucfg,
+                );
+                self.set_io_ok(format!(
+                    "24h Duck-Curve & N-1 Audit ({:.1} ms): 3h Ramp {:.2} MW | Microgrid Gain +{:.1} pts",
+                    audit.solve_time_ms,
+                    audit.duck_curve_max_3h_ramp_mw,
+                    audit.mean_microgrid_gain_pts
+                ));
+                self.latest_utility_24h_report = Some(audit);
+            }
         } else if !keep_open {
             self.command_palette_open = false;
             self.command_palette_just_opened = false;
@@ -10578,6 +10623,100 @@ Storage   : Min {:.1}% (P10 {:.1}%) | High-Zone {:.1} psi | P(BWA)={:.1}% ({:.0}
                                 }
                             }
                         });
+
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("5. 24h Duck-Curve & N-1 Substation Audit:")
+                                .strong()
+                                .color(Color32::from_rgb(56, 189, 248)),
+                        );
+                        if ui
+                            .button(
+                                egui::RichText::new("Run 24h Duck-Curve & N-1 Contingency Audit")
+                                    .strong()
+                                    .color(Color32::from_rgb(52, 211, 153)),
+                            )
+                            .clicked()
+                        {
+                            let audit = evaluate_utility_24h_and_contingency_audit(
+                                &self.world.network,
+                                &self.world.parcels,
+                                &self.world.emergency_facilities,
+                                &ucfg,
+                            );
+                            self.set_io_ok(format!(
+                                "24h Duck-Curve & N-1 Audit ({:.1} ms): 3h Ramp {:.2} MW | Microgrid Gain +{:.1} pts",
+                                audit.solve_time_ms,
+                                audit.duck_curve_max_3h_ramp_mw,
+                                audit.mean_microgrid_gain_pts
+                            ));
+                            self.latest_utility_24h_report = Some(audit);
+                        }
+                        if let Some(audit) = self.latest_utility_24h_report.clone() {
+                            ui.monospace(format!(
+                                "Duck Net Load: {:.2}..{:.2} MW | Max 3h Ramp: {:.2} MW\nWorst ANSI: {:02}:00 ({:.1}%) | Peak Feeder: {:.1}%\nWorst N-1: {} ({:.1}%) | Microgrid Gain: +{:.1} pts",
+                                audit.duck_curve_min_net_mw,
+                                audit.duck_curve_peak_net_mw,
+                                audit.duck_curve_max_3h_ramp_mw,
+                                audit.worst_ansi_hour,
+                                audit.min_ansi_compliance_pct,
+                                audit.peak_feeder_loading_pct,
+                                audit.worst_n1_substation_label,
+                                audit.worst_n1_composite_pct,
+                                audit.mean_microgrid_gain_pts,
+                            ));
+                            for c in &audit.contingencies {
+                                ui.small(format!(
+                                    "{}: En {:.0}% | DarkSig {} | 20psi {:.0}% | {:.1}% -> Microgrid {:.1}% (+{:.1})",
+                                    c.substation_label,
+                                    c.energized_nodes_pct,
+                                    c.darkened_signals,
+                                    c.water_20psi_pct,
+                                    c.composite_lifeline_pct,
+                                    c.microgrid_composite_pct,
+                                    c.microgrid_recovery_pts,
+                                ));
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.small_button("Export 24h CSV").clicked() {
+                                    match audit.export_diurnal_csv_path(Path::new(
+                                        &self.utility_diurnal_csv_path,
+                                    )) {
+                                        Ok(n) => self.set_io_ok(format!(
+                                            "Exported {n} 24h duck-curve rows -> {}",
+                                            self.utility_diurnal_csv_path
+                                        )),
+                                        Err(e) => self.set_io_err(format!("24h CSV failed: {e}")),
+                                    }
+                                }
+                                if ui.small_button("Export N-1 CSV").clicked() {
+                                    match audit.export_contingency_csv_path(Path::new(
+                                        &self.utility_contingency_csv_path,
+                                    )) {
+                                        Ok(n) => self.set_io_ok(format!(
+                                            "Exported {n} N-1 contingency rows -> {}",
+                                            self.utility_contingency_csv_path
+                                        )),
+                                        Err(e) => self.set_io_err(format!("N-1 CSV failed: {e}")),
+                                    }
+                                }
+                                if ui.small_button("Export Audit JSON").clicked() {
+                                    let jpath = Path::new(&self.utility_json_path);
+                                    if let Some(p) = jpath.parent() {
+                                        if !p.as_os_str().is_empty() {
+                                            let _ = std::fs::create_dir_all(p);
+                                        }
+                                    }
+                                    match std::fs::write(jpath, audit.to_json_pretty()) {
+                                        Ok(_) => self.set_io_ok(format!(
+                                            "Exported 24h & N-1 audit JSON -> {}",
+                                            self.utility_json_path
+                                        )),
+                                        Err(e) => self.set_io_err(format!("JSON failed: {e}")),
+                                    }
+                                }
+                            });
+                        }
                     }
                 });
             });

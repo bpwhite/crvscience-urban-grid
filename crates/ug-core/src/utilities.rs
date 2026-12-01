@@ -40,6 +40,8 @@ use std::path::Path;
 use std::time::Instant;
 
 pub const UTILITY_NODE_CSV_HEADER: &str = "junction_id,pos_x,pos_y,elevation_m,energized,voltage_pu,ansi_c84_1_ok,electric_load_kw,water_head_m,water_pressure_psi,fire_flow_20psi_ok,sewer_inflow_lps,sewer_d_over_d,sewer_surcharged_sso,signal_darkened";
+pub const UTILITY_DIURNAL_CSV_HEADER: &str = "hour,total_load_mw,solar_pv_mw,net_import_mw,min_voltage_pu,max_voltage_pu,ansi_c84_1_compliance_pct,max_feeder_loading_pct,min_water_psi,nodes_meeting_20psi_pct,max_sewer_d_over_d,sso_nodes,darkened_signals,composite_lifeline_pct";
+pub const UTILITY_CONTINGENCY_CSV_HEADER: &str = "substation_idx,substation_label,energized_nodes_pct,darkened_signals,booster_pumps_online,water_20psi_pct,wwtp_online,composite_lifeline_pct,microgrid_composite_pct,microgrid_recovery_pts,microgrid_water_20psi_pct";
 
 pub const PSI_PER_METER_H2O: f64 = 1.422_334;
 pub const MIN_FIRE_FLOW_RESIDUAL_PSI: f64 = 20.0; // USFA / NFPA / AWWA minimum residual hydrant pressure
@@ -1220,5 +1222,319 @@ pub fn evaluate_coupled_utility_grids(
         node_telemetry,
         composite_lifeline_score_pct: ((health_sum / nf) * 100.0).clamp(0.0, 100.0),
         solve_time_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+/// Hourly row in a 24-hour coupled utility duck-curve & wet-weather stress sweep.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UtilityDiurnalHourRow {
+    pub hour: usize,
+    pub total_load_mw: f64,
+    pub solar_pv_mw: f64,
+    pub net_import_mw: f64,
+    pub min_voltage_pu: f64,
+    pub max_voltage_pu: f64,
+    pub ansi_c84_1_compliance_pct: f64,
+    pub max_feeder_loading_pct: f64,
+    pub min_water_psi: f64,
+    pub nodes_meeting_20psi_pct: f64,
+    pub max_sewer_d_over_d: f64,
+    pub sso_nodes: usize,
+    pub darkened_signals: usize,
+    pub composite_lifeline_pct: f64,
+}
+
+/// N-1 single-substation outage cascade audit comparing grid-only vs. microgrid/diesel backup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubstationContingencyRow {
+    pub substation_idx: usize,
+    pub substation_label: String,
+    pub energized_nodes_pct: f64,
+    pub darkened_signals: usize,
+    pub booster_pumps_online: bool,
+    pub water_20psi_pct: f64,
+    pub wwtp_online: bool,
+    pub composite_lifeline_pct: f64,
+    pub microgrid_composite_pct: f64,
+    pub microgrid_recovery_pts: f64,
+    pub microgrid_water_20psi_pct: f64,
+}
+
+/// Combined 24-hour CAISO-style solar duck-curve / EV evening ramp sweep + N-1 substation contingency audit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Utility24hAndContingencyReport {
+    pub hourly_rows: Vec<UtilityDiurnalHourRow>,
+    pub duck_curve_min_net_mw: f64,
+    pub duck_curve_peak_net_mw: f64,
+    pub duck_curve_max_3h_ramp_mw: f64,
+    pub worst_ansi_hour: usize,
+    pub min_ansi_compliance_pct: f64,
+    pub peak_feeder_loading_pct: f64,
+    pub contingencies: Vec<SubstationContingencyRow>,
+    pub worst_n1_substation_label: String,
+    pub worst_n1_composite_pct: f64,
+    pub mean_microgrid_gain_pts: f64,
+    pub solve_time_ms: f64,
+}
+
+impl Utility24hAndContingencyReport {
+    pub fn to_diurnal_csv_string(&self) -> String {
+        let mut out = String::with_capacity(2048);
+        out.push_str(UTILITY_DIURNAL_CSV_HEADER);
+        out.push('\n');
+        for r in &self.hourly_rows {
+            out.push_str(&format!(
+                "{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{:.2},{:.2},{:.2},{:.3},{},{},{:.2}\n",
+                r.hour,
+                r.total_load_mw,
+                r.solar_pv_mw,
+                r.net_import_mw,
+                r.min_voltage_pu,
+                r.max_voltage_pu,
+                r.ansi_c84_1_compliance_pct,
+                r.max_feeder_loading_pct,
+                r.min_water_psi,
+                r.nodes_meeting_20psi_pct,
+                r.max_sewer_d_over_d,
+                r.sso_nodes,
+                r.darkened_signals,
+                r.composite_lifeline_pct,
+            ));
+        }
+        out
+    }
+
+    pub fn to_contingency_csv_string(&self) -> String {
+        let mut out = String::with_capacity(1024);
+        out.push_str(UTILITY_CONTINGENCY_CSV_HEADER);
+        out.push('\n');
+        for c in &self.contingencies {
+            let lbl = if c.substation_label.contains(',') || c.substation_label.contains('"') {
+                format!("\"{}\"", c.substation_label.replace('"', "\"\""))
+            } else {
+                c.substation_label.clone()
+            };
+            out.push_str(&format!(
+                "{},{},{:.2},{},{},{:.2},{},{:.2},{:.2},{:.2},{:.2}\n",
+                c.substation_idx,
+                lbl,
+                c.energized_nodes_pct,
+                c.darkened_signals,
+                c.booster_pumps_online,
+                c.water_20psi_pct,
+                c.wwtp_online,
+                c.composite_lifeline_pct,
+                c.microgrid_composite_pct,
+                c.microgrid_recovery_pts,
+                c.microgrid_water_20psi_pct,
+            ));
+        }
+        out
+    }
+
+    pub fn export_diurnal_csv_path(&self, path: &Path) -> io::Result<usize> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(path, self.to_diurnal_csv_string())?;
+        Ok(self.hourly_rows.len())
+    }
+
+    pub fn export_contingency_csv_path(&self, path: &Path) -> io::Result<usize> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(path, self.to_contingency_csv_string())?;
+        Ok(self.contingencies.len())
+    }
+
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+/// Evaluates a full 24-hour (`00:00..23:00`) coupled utility duck-curve / EV evening-ramp sweep
+/// plus an exhaustive N-1 substation contingency cascade audit (comparing unmitigated vs. microgrid backup).
+pub fn evaluate_utility_24h_and_contingency_audit(
+    net: &RoadNetwork,
+    parcels: &[Parcel],
+    facilities: &[EmergencyFacility],
+    cfg: &UtilityGridsConfig,
+) -> Utility24hAndContingencyReport {
+    let t0 = Instant::now();
+    let mut hourly_rows = Vec::with_capacity(24);
+    let mut min_net = f64::INFINITY;
+    let mut peak_net = 0.0_f64;
+    let mut worst_ansi_hour = 0usize;
+    let mut min_ansi = 100.0_f64;
+    let mut peak_fdr = 0.0_f64;
+
+    for hr in 0..24 {
+        let rep = evaluate_coupled_utility_grids(net, parcels, facilities, hr as f64 + 0.5, cfg);
+        let net_mw = rep.electrical.net_substation_import_mw;
+        if net_mw < min_net {
+            min_net = net_mw;
+        }
+        if net_mw > peak_net {
+            peak_net = net_mw;
+        }
+        if rep.electrical.ansi_c84_1_compliance_pct < min_ansi {
+            min_ansi = rep.electrical.ansi_c84_1_compliance_pct;
+            worst_ansi_hour = hr;
+        }
+        if rep.electrical.max_feeder_loading_pct > peak_fdr {
+            peak_fdr = rep.electrical.max_feeder_loading_pct;
+        }
+        hourly_rows.push(UtilityDiurnalHourRow {
+            hour: hr,
+            total_load_mw: rep.electrical.total_load_mw,
+            solar_pv_mw: rep.electrical.solar_pv_generation_mw,
+            net_import_mw: net_mw,
+            min_voltage_pu: rep.electrical.min_voltage_pu,
+            max_voltage_pu: rep.electrical.max_voltage_pu,
+            ansi_c84_1_compliance_pct: rep.electrical.ansi_c84_1_compliance_pct,
+            max_feeder_loading_pct: rep.electrical.max_feeder_loading_pct,
+            min_water_psi: rep.water.min_residual_pressure_psi,
+            nodes_meeting_20psi_pct: rep.water.nodes_meeting_20psi_fire_pct,
+            max_sewer_d_over_d: rep.wastewater.max_pipe_d_over_d,
+            sso_nodes: rep.wastewater.surcharged_sso_nodes_count,
+            darkened_signals: rep.electrical.darkened_signal_junctions_count,
+            composite_lifeline_pct: rep.composite_lifeline_score_pct,
+        });
+    }
+
+    if !min_net.is_finite() {
+        min_net = 0.0;
+    }
+
+    let mut max_3h_ramp = 0.0_f64;
+    for hr in 3..hourly_rows.len() {
+        let ramp = (hourly_rows[hr].net_import_mw - hourly_rows[hr - 3].net_import_mw).max(0.0);
+        if ramp > max_3h_ramp {
+            max_3h_ramp = ramp;
+        }
+    }
+
+    // N-1 Substation Contingency Audit at peak evening stress (19:00)
+    let base_ref = evaluate_coupled_utility_grids(net, parcels, facilities, 19.0, cfg);
+    let n_subs = base_ref.electrical.num_substations_total;
+    let mut contingencies = Vec::with_capacity(n_subs);
+    let mut worst_lbl = "None".to_string();
+    let mut worst_comp = 100.0_f64;
+    let mut gain_sum = 0.0_f64;
+
+    for s_idx in 0..n_subs {
+        let mut cfg_no_bk = cfg.clone();
+        cfg_no_bk.tripped_substation_indices = vec![s_idx];
+        cfg_no_bk.critical_backup_generators_enabled = false;
+        let rep_no_bk = evaluate_coupled_utility_grids(net, parcels, facilities, 19.0, &cfg_no_bk);
+
+        let mut cfg_bk = cfg.clone();
+        cfg_bk.tripped_substation_indices = vec![s_idx];
+        cfg_bk.critical_backup_generators_enabled = true;
+        let rep_bk = evaluate_coupled_utility_grids(net, parcels, facilities, 19.0, &cfg_bk);
+
+        let lbl = format!("12.47kV Substation #{}", s_idx + 1);
+        let gain = rep_bk.composite_lifeline_score_pct - rep_no_bk.composite_lifeline_score_pct;
+        gain_sum += gain;
+        if rep_no_bk.composite_lifeline_score_pct < worst_comp {
+            worst_comp = rep_no_bk.composite_lifeline_score_pct;
+            worst_lbl = lbl.clone();
+        }
+
+        contingencies.push(SubstationContingencyRow {
+            substation_idx: s_idx,
+            substation_label: lbl,
+            energized_nodes_pct: rep_no_bk.electrical.energized_nodes_pct,
+            darkened_signals: rep_no_bk.electrical.darkened_signal_junctions_count,
+            booster_pumps_online: rep_no_bk.water.booster_pumps_energized,
+            water_20psi_pct: rep_no_bk.water.nodes_meeting_20psi_fire_pct,
+            wwtp_online: rep_no_bk.wastewater.wwtp_energized,
+            composite_lifeline_pct: rep_no_bk.composite_lifeline_score_pct,
+            microgrid_composite_pct: rep_bk.composite_lifeline_score_pct,
+            microgrid_recovery_pts: gain,
+            microgrid_water_20psi_pct: rep_bk.water.nodes_meeting_20psi_fire_pct,
+        });
+    }
+
+    let mean_gain = if contingencies.is_empty() {
+        0.0
+    } else {
+        gain_sum / (contingencies.len() as f64)
+    };
+
+    Utility24hAndContingencyReport {
+        hourly_rows,
+        duck_curve_min_net_mw: min_net,
+        duck_curve_peak_net_mw: peak_net,
+        duck_curve_max_3h_ramp_mw: max_3h_ramp,
+        worst_ansi_hour,
+        min_ansi_compliance_pct: min_ansi,
+        peak_feeder_loading_pct: peak_fdr,
+        contingencies,
+        worst_n1_substation_label: worst_lbl,
+        worst_n1_composite_pct: worst_comp,
+        mean_microgrid_gain_pts: mean_gain,
+        solve_time_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emergency::synthesize_default_facilities;
+    use crate::osm::{builtin_riverfront_bridges_osm, parse_osm_xml_str};
+    use crate::zoning::generate_parcels_for_network;
+
+    #[test]
+    fn test_utility_24h_duck_curve_and_n1_substation_contingency_audit() {
+        let osm = parse_osm_xml_str(&builtin_riverfront_bridges_osm()).expect("Riverfront OSM");
+        let net = RoadNetwork::compile(&osm);
+        let parcels = generate_parcels_for_network(&net);
+        let facilities = synthesize_default_facilities(&net);
+
+        let cfg = UtilityGridsConfig {
+            solar_pv_penetration_pct: 45.0,
+            ev_charging_penetration_pct: 40.0,
+            storm_rainfall_mm_hr: 18.0,
+            ..UtilityGridsConfig::default()
+        };
+        let audit = evaluate_utility_24h_and_contingency_audit(&net, &parcels, &facilities, &cfg);
+        assert_eq!(audit.hourly_rows.len(), 24);
+        assert!(audit.duck_curve_peak_net_mw >= audit.duck_curve_min_net_mw);
+        assert!(audit.duck_curve_max_3h_ramp_mw > 0.0);
+
+        // Midday solar (12:00) must reduce net substation import relative to evening EV peak (19:00)
+        let noon = &audit.hourly_rows[12];
+        let eve = &audit.hourly_rows[19];
+        assert!(noon.solar_pv_mw > 0.0);
+        assert!(eve.net_import_mw > noon.net_import_mw);
+
+        // N-1 contingency audit must cover every substation and show microgrid recovery
+        assert!(!audit.contingencies.is_empty());
+        for c in &audit.contingencies {
+            assert!(c.microgrid_composite_pct >= c.composite_lifeline_pct);
+            assert!(c.microgrid_water_20psi_pct >= c.water_20psi_pct);
+        }
+
+        // Verify CSV & JSON serialization roundtrip
+        let d_csv = audit.to_diurnal_csv_string();
+        let d_lines: Vec<&str> = d_csv.lines().collect();
+        assert_eq!(d_lines.len(), 25);
+        assert_eq!(d_lines[0].split(',').count(), 14);
+
+        let c_csv = audit.to_contingency_csv_string();
+        let c_lines: Vec<&str> = c_csv.lines().collect();
+        assert_eq!(c_lines.len(), audit.contingencies.len() + 1);
+        assert_eq!(c_lines[0].split(',').count(), 11);
+
+        let json = audit.to_json_pretty();
+        let parsed: Utility24hAndContingencyReport =
+            serde_json::from_str(&json).expect("Valid 24h utility audit JSON");
+        assert_eq!(parsed.hourly_rows.len(), 24);
     }
 }

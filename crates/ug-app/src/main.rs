@@ -31,7 +31,8 @@ use ug_core::{
     apply_tod_upzoning_policy, builtin_braess_diamond_osm, builtin_foothill_canyon_wui_osm,
     builtin_harbor_peninsula_osm, builtin_metropolis_50k_osm, builtin_radial_ring_plazas_osm,
     builtin_riverfront_bridges_osm, builtin_roundabout_osm,
-    evaluate_multi_scenario_resilience_diff, load_osm_path, parse_osm_xml_str,
+    evaluate_multi_scenario_resilience_diff, evaluate_utility_24h_and_contingency_audit,
+    load_osm_path, parse_osm_xml_str,
     plan_corridor_fortification_portfolio,
     BatchExperimentConfig, BusynessModel, DisruptionInterdictionDepth, DiurnalDispatchRegime,
     DiurnalProfileConfig, DiurnalWindowPreset, HypercubeConfig, HypercubeQueueDiscipline,
@@ -580,6 +581,13 @@ enum Commands {
         trip_all_substations: bool,
         #[arg(long, default_value_t = false)]
         backup_generators: bool,
+        /// Run 24-hour solar duck-curve / EV evening ramp sweep & N-1 substation contingency audit
+        #[arg(long, default_value_t = false)]
+        sweep_24h: bool,
+        #[arg(long)]
+        diurnal_csv_out: Option<PathBuf>,
+        #[arg(long)]
+        contingency_csv_out: Option<PathBuf>,
         #[arg(long)]
         csv_out: Option<PathBuf>,
         #[arg(long)]
@@ -2042,6 +2050,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             storm_mm_hr,
             trip_all_substations,
             backup_generators,
+            sweep_24h,
+            diurnal_csv_out,
+            contingency_csv_out,
             csv_out,
             json_out,
         } => {
@@ -2066,56 +2077,112 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 critical_backup_generators_enabled: backup_generators,
                 ..UtilityGridsConfig::default()
             };
-            let rep = world.evaluate_utility_grids(&ucfg);
-            println!(
-                "=== urban-grid v3.0 Coupled Electrical, Water & Wastewater Grids ({:.2} ms | Composite Health {:.1}%) ===",
-                rep.solve_time_ms, rep.composite_lifeline_score_pct
-            );
-            println!(
-                "  [ELECTRICAL 12.47kV] Energized: {:.1}% | V = {:.3}..{:.3} p.u. (ANSI C84.1: {:.1}%) | Load {:.2} MW - PV {:.2} MW | Losses {:.1} kW ({:.2}%) | Dark Signals: {}",
-                rep.electrical.energized_nodes_pct,
-                rep.electrical.min_voltage_pu,
-                rep.electrical.max_voltage_pu,
-                rep.electrical.ansi_c84_1_compliance_pct,
-                rep.electrical.total_load_mw,
-                rep.electrical.solar_pv_generation_mw,
-                rep.electrical.line_resistive_losses_kw,
-                rep.electrical.loss_pct,
-                rep.electrical.darkened_signal_junctions_count
-            );
-            println!(
-                "  [POTABLE WATER]      Boosters: {} | Pressure = {:.1}..{:.1} psi (Mean {:.1} psi | >=20psi Fire: {:.1}%) | Supply {:.1} L/s (Fire {:.1} L/s) | Pump {:.1} kW",
-                if rep.water.booster_pumps_energized { "ONLINE" } else { "OFF (GRAVITY)" },
-                rep.water.min_residual_pressure_psi,
-                rep.water.max_residual_pressure_psi,
-                rep.water.mean_residual_pressure_psi,
-                rep.water.nodes_meeting_20psi_fire_pct,
-                rep.water.total_supply_lps,
-                rep.water.fire_hydrant_demand_lps,
-                rep.water.pumping_power_kw
-            );
-            println!(
-                "  [WASTEWATER SEWER]   WWTP: {} ({:.1}% cap) | DWF {:.1} L/s + Storm RDII {:.1} L/s = {:.1} L/s | Max d/D = {:.2} | SSO Nodes: {} ({:.1} L/s)",
-                if rep.wastewater.wwtp_energized { "ONLINE" } else { "TRIPPED" },
-                rep.wastewater.wwtp_utilization_pct,
-                rep.wastewater.dry_weather_sanitary_lps,
-                rep.wastewater.wet_weather_rdii_lps,
-                rep.wastewater.total_wwtp_influent_lps,
-                rep.wastewater.max_pipe_d_over_d,
-                rep.wastewater.surcharged_sso_nodes_count,
-                rep.wastewater.estimated_sso_overflow_lps
-            );
-            if let Some(cout) = csv_out {
-                let n = rep.export_csv_path(&cout)?;
-                println!("Exported {n} utility junction rows -> {:?}", cout);
-            }
-            if let Some(jout) = json_out {
-                if let Some(parent) = jout.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent)?;
-                    }
+            if sweep_24h || diurnal_csv_out.is_some() || contingency_csv_out.is_some() {
+                let audit = evaluate_utility_24h_and_contingency_audit(
+                    &world.network,
+                    &world.parcels,
+                    &world.emergency_facilities,
+                    &ucfg,
+                );
+                println!(
+                    "=== urban-grid v5.2 24h Utility Duck-Curve & N-1 Substation Contingency Audit ({:.2} ms) ===",
+                    audit.solve_time_ms
+                );
+                println!(
+                    "  [24H DUCK CURVE] Net Import: {:.2}..{:.2} MW | Max 3h Ramp: {:.2} MW | Worst ANSI Hour: {:02}:00 ({:.1}%) | Peak Feeder: {:.1}%",
+                    audit.duck_curve_min_net_mw,
+                    audit.duck_curve_peak_net_mw,
+                    audit.duck_curve_max_3h_ramp_mw,
+                    audit.worst_ansi_hour,
+                    audit.min_ansi_compliance_pct,
+                    audit.peak_feeder_loading_pct
+                );
+                println!(
+                    "  [N-1 CONTINGENCY] Worst: {} ({:.1}% composite) | Mean Microgrid Gain: +{:.1} pts",
+                    audit.worst_n1_substation_label,
+                    audit.worst_n1_composite_pct,
+                    audit.mean_microgrid_gain_pts
+                );
+                for c in &audit.contingencies {
+                    println!(
+                        "    - {:<22}: Energized {:>5.1}% | DarkSig {:>2} | 20psi {:>5.1}% | Comp {:>5.1}% -> Microgrid {:>5.1}% (+{:.1} pts)",
+                        c.substation_label,
+                        c.energized_nodes_pct,
+                        c.darkened_signals,
+                        c.water_20psi_pct,
+                        c.composite_lifeline_pct,
+                        c.microgrid_composite_pct,
+                        c.microgrid_recovery_pts
+                    );
                 }
-                fs::write(jout, serde_json::to_string_pretty(&rep)?)?;
+                if let Some(dcsv) = diurnal_csv_out {
+                    let n = audit.export_diurnal_csv_path(&dcsv)?;
+                    println!("Exported {n} hourly duck-curve rows -> {:?}", dcsv);
+                }
+                if let Some(ccsv) = contingency_csv_out {
+                    let n = audit.export_contingency_csv_path(&ccsv)?;
+                    println!("Exported {n} N-1 contingency rows -> {:?}", ccsv);
+                }
+                if let Some(jout) = json_out {
+                    if let Some(parent) = jout.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent)?;
+                        }
+                    }
+                    fs::write(jout, audit.to_json_pretty())?;
+                }
+            } else {
+                let rep = world.evaluate_utility_grids(&ucfg);
+                println!(
+                    "=== urban-grid v5.2 Coupled Electrical, Water & Wastewater Grids ({:.2} ms | Composite Health {:.1}%) ===",
+                    rep.solve_time_ms, rep.composite_lifeline_score_pct
+                );
+                println!(
+                    "  [ELECTRICAL 12.47kV] Energized: {:.1}% | V = {:.3}..{:.3} p.u. (ANSI C84.1: {:.1}%) | Load {:.2} MW - PV {:.2} MW | Losses {:.1} kW ({:.2}%) | Dark Signals: {}",
+                    rep.electrical.energized_nodes_pct,
+                    rep.electrical.min_voltage_pu,
+                    rep.electrical.max_voltage_pu,
+                    rep.electrical.ansi_c84_1_compliance_pct,
+                    rep.electrical.total_load_mw,
+                    rep.electrical.solar_pv_generation_mw,
+                    rep.electrical.line_resistive_losses_kw,
+                    rep.electrical.loss_pct,
+                    rep.electrical.darkened_signal_junctions_count
+                );
+                println!(
+                    "  [POTABLE WATER]      Boosters: {} | Pressure = {:.1}..{:.1} psi (Mean {:.1} psi | >=20psi Fire: {:.1}%) | Supply {:.1} L/s (Fire {:.1} L/s) | Pump {:.1} kW",
+                    if rep.water.booster_pumps_energized { "ONLINE" } else { "OFF (GRAVITY)" },
+                    rep.water.min_residual_pressure_psi,
+                    rep.water.max_residual_pressure_psi,
+                    rep.water.mean_residual_pressure_psi,
+                    rep.water.nodes_meeting_20psi_fire_pct,
+                    rep.water.total_supply_lps,
+                    rep.water.fire_hydrant_demand_lps,
+                    rep.water.pumping_power_kw
+                );
+                println!(
+                    "  [WASTEWATER SEWER]   WWTP: {} ({:.1}% cap) | DWF {:.1} L/s + Storm RDII {:.1} L/s = {:.1} L/s | Max d/D = {:.2} | SSO Nodes: {} ({:.1} L/s)",
+                    if rep.wastewater.wwtp_energized { "ONLINE" } else { "TRIPPED" },
+                    rep.wastewater.wwtp_utilization_pct,
+                    rep.wastewater.dry_weather_sanitary_lps,
+                    rep.wastewater.wet_weather_rdii_lps,
+                    rep.wastewater.total_wwtp_influent_lps,
+                    rep.wastewater.max_pipe_d_over_d,
+                    rep.wastewater.surcharged_sso_nodes_count,
+                    rep.wastewater.estimated_sso_overflow_lps
+                );
+                if let Some(cout) = csv_out {
+                    let n = rep.export_csv_path(&cout)?;
+                    println!("Exported {n} utility junction rows -> {:?}", cout);
+                }
+                if let Some(jout) = json_out {
+                    if let Some(parent) = jout.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent)?;
+                        }
+                    }
+                    fs::write(jout, serde_json::to_string_pretty(&rep)?)?;
+                }
             }
         }
         Commands::Ffe {
@@ -3861,6 +3928,47 @@ mod tests {
                 assert_eq!(fortify_budget, 3);
                 assert_eq!(fortify_csv, Some(PathBuf::from("exports/fortify.csv")));
                 assert_eq!(fortify_json, Some(PathBuf::from("exports/fortify.json")));
+            }
+            other => panic!("Unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_utilities_sweep_24h_flags() {
+        let cli = Cli::try_parse_from([
+            "urban-grid",
+            "utilities",
+            "--scenario",
+            "riverfront-bridges",
+            "--sweep-24h",
+            "--solar-pct",
+            "45",
+            "--ev-pct",
+            "35",
+            "--diurnal-csv-out",
+            "exports/duck.csv",
+            "--contingency-csv-out",
+            "exports/n1.csv",
+            "--json-out",
+            "exports/util.json",
+        ])
+        .expect("Utilities 24h CLI parse must succeed");
+        match cli.command {
+            Some(Commands::Utilities {
+                sweep_24h,
+                solar_pct,
+                ev_pct,
+                diurnal_csv_out,
+                contingency_csv_out,
+                json_out,
+                ..
+            }) => {
+                assert!(sweep_24h);
+                assert!((solar_pct - 45.0).abs() < 1e-6);
+                assert!((ev_pct - 35.0).abs() < 1e-6);
+                assert_eq!(diurnal_csv_out, Some(PathBuf::from("exports/duck.csv")));
+                assert_eq!(contingency_csv_out, Some(PathBuf::from("exports/n1.csv")));
+                assert_eq!(json_out, Some(PathBuf::from("exports/util.json")));
             }
             other => panic!("Unexpected command: {other:?}"),
         }

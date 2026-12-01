@@ -82,7 +82,7 @@
       "p90_travel_s": 58.16,
       "parcel_cov_pct": 100.0,
       "resident_cov_pct": 100.0,
-      "solve_time_ms": 15.07,
+      "solve_time_ms": 15.84,
       "target_met": true,
       "total_stations": 1
     },
@@ -140,7 +140,7 @@
         }
       ],
       "second_due_cov_pct": 100.0,
-      "solve_time_ms": 50.74,
+      "solve_time_ms": 45.13,
       "total_apparatus": 4,
       "total_stations": 4
     },
