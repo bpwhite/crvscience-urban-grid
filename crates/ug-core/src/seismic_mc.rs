@@ -2452,3 +2452,441 @@ pub fn run_seismic_monte_carlo_simulation(
         solve_time_ms: t0.elapsed().as_secs_f64() * 1000.0,
     }
 }
+
+// ================================================================================================
+// Bruneau (2003) / Bocchini-Frangopol (2012) Seismic Retrofit BCR & Repair Crew Scheduler
+// ================================================================================================
+
+pub const SEISMIC_RETROFIT_CSV_HEADER: &str = "bridge_id,bridge_label,base_archetype,already_retrofitted,length_m,retrofit_cost_m_usd,closure_prob_day0_pct,expected_repair_days,avoided_loss_m_usd,bcr,selected_for_retrofit,crew_priority_rank,assigned_crew,repair_start_day,repair_finish_day";
+
+/// Configuration for capital-constrained seismic bridge retrofit Benefit-Cost Ratio (`BCR`)
+/// optimization and post-earthquake repair crew priority scheduling.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeismicRetrofitConfig {
+    /// Available pre-earthquake seismic retrofit capital budget in millions of USD (`$M`).
+    pub budget_m_usd: f64,
+    /// Number of parallel heavy bridge-repair crews dispatched post-earthquake (`>= 1`).
+    pub repair_crews: usize,
+    /// Regional economic detour + emergency-access loss per closed bridge-day (`$M / day`).
+    pub value_of_day_closure_m_usd: f64,
+    /// Fraction of pre-retrofit seismic closure & repair downtime averted by column/bearing retrofit (`0.1..0.95`).
+    pub retrofit_effectiveness_fraction: f64,
+}
+
+impl Default for SeismicRetrofitConfig {
+    fn default() -> Self {
+        Self {
+            budget_m_usd: 25.0,
+            repair_crews: 2,
+            value_of_day_closure_m_usd: 0.35,
+            retrofit_effectiveness_fraction: 0.68,
+        }
+    }
+}
+
+/// Per-bridge seismic retrofit Benefit-Cost Ratio (`BCR`) and Weighted Smith's-Rule crew dispatch entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BridgeRetrofitAndCrewEntry {
+    pub bridge_id: usize,
+    pub bridge_label: String,
+    pub base_archetype: BridgeStructuralArchetype,
+    pub already_retrofitted: bool,
+    pub length_m: f64,
+    pub retrofit_cost_m_usd: f64,
+    pub closure_prob_day0_pct: f64,
+    pub expected_repair_days: f64,
+    pub avoided_direct_repair_m_usd: f64,
+    pub avoided_detour_loss_m_usd: f64,
+    pub total_avoided_loss_m_usd: f64,
+    pub benefit_cost_ratio: f64,
+    pub resilience_gain_pct_days: f64,
+    pub selected_for_retrofit: bool,
+    /// 1-based post-earthquake crew dispatch priority rank (`0` if undamaged / no repair needed).
+    pub crew_priority_rank: usize,
+    /// 1-based assigned heavy repair crew index (`0` if undamaged).
+    pub assigned_crew: usize,
+    pub repair_start_day: f64,
+    pub repair_finish_day: f64,
+}
+
+/// Complete capital-constrained seismic bridge retrofit BCR portfolio and post-earthquake repair
+/// crew scheduling audit grounded in the Bruneau et al. (2003) 90-day resilience triangle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeismicRetrofitAndCrewReport {
+    pub budget_m_usd: f64,
+    pub budget_spent_m_usd: f64,
+    pub repair_crews: usize,
+    pub total_bridges: usize,
+    pub selected_retrofit_count: usize,
+    /// Baseline Bruneau 90-day resilience triangle loss integral `integral_0^90 (100 - Q(t)) dt` (`%·days`).
+    pub baseline_resilience_loss_pct_days: f64,
+    /// Projected post-retrofit 90-day resilience loss integral (`%·days`).
+    pub projected_resilience_loss_pct_days: f64,
+    /// Projected post-retrofit Bruneau 90-day Resilience Index `R90` (`0..100%`).
+    pub projected_bruneau_r90_pct: f64,
+    pub total_avoided_loss_m_usd: f64,
+    /// Portfolio-level Benefit-Cost Ratio (`total_avoided_loss_m_usd / budget_spent_m_usd`).
+    pub portfolio_bcr: f64,
+    /// Makespan (days until last damaged bridge reopens) under Weighted Smith's-Rule dispatch.
+    pub priority_makespan_days: f64,
+    /// Makespan under naive FIFO (bridge-ID order) dispatch.
+    pub fifo_makespan_days: f64,
+    /// Reduction in severity-weighted bridge downtime (`%`) achieved by Smith's-Rule vs. FIFO.
+    pub weighted_flow_reduction_pct: f64,
+    pub entries: Vec<BridgeRetrofitAndCrewEntry>,
+}
+
+impl SeismicRetrofitAndCrewReport {
+    /// Serializes per-bridge retrofit BCR and post-earthquake crew schedule to CSV.
+    pub fn to_csv_string(&self) -> String {
+        let mut out = String::from(SEISMIC_RETROFIT_CSV_HEADER);
+        out.push('\n');
+        for e in &self.entries {
+            out.push_str(&format!(
+                "{},\"{}\",\"{}\",{},{:.1},{:.2},{:.1},{:.2},{:.2},{:.2},{},{},{},{:.2},{:.2}\n",
+                e.bridge_id + 1,
+                e.bridge_label.replace('"', "'"),
+                e.base_archetype.short_label(),
+                e.already_retrofitted,
+                e.length_m,
+                e.retrofit_cost_m_usd,
+                e.closure_prob_day0_pct,
+                e.expected_repair_days,
+                e.total_avoided_loss_m_usd,
+                e.benefit_cost_ratio,
+                e.selected_for_retrofit,
+                e.crew_priority_rank,
+                e.assigned_crew,
+                e.repair_start_day,
+                e.repair_finish_day
+            ));
+        }
+        out
+    }
+
+    pub fn export_csv_path(&self, path: &Path) -> io::Result<usize> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(path, self.to_csv_string())?;
+        Ok(self.entries.len())
+    }
+}
+
+/// Optimizes a capital-constrained seismic bridge retrofit portfolio by Benefit-Cost Ratio (`BCR`)
+/// and computes a Weighted Smith's-Rule (`w_i / p_i`) post-earthquake repair crew dispatch schedule.
+pub fn optimize_seismic_retrofit_and_crew_schedule(
+    report: &SeismicMonteCarloReport,
+    cfg: &SeismicRetrofitConfig,
+) -> SeismicRetrofitAndCrewReport {
+    let budget = cfg.budget_m_usd.max(0.0);
+    let crews = cfg.repair_crews.max(1);
+    let day_loss_m = cfg.value_of_day_closure_m_usd.clamp(0.02, 10.0);
+    let eff = cfg.retrofit_effectiveness_fraction.clamp(0.10, 0.95);
+
+    let baseline_loss_pct_days =
+        ((100.0 - report.bruneau_resilience_index_90d_pct).max(0.0)) * 90.0;
+
+    let total_risk_weight: f64 = report
+        .bridge_inventory
+        .iter()
+        .map(|b| (b.mc_closure_rate_pct / 100.0) * b.expected_repair_days.max(0.1))
+        .sum::<f64>()
+        .max(1e-9);
+
+    let mut entries: Vec<BridgeRetrofitAndCrewEntry> = report
+        .bridge_inventory
+        .iter()
+        .map(|b| {
+            let span_factor = (b.length_m / 120.0).clamp(0.55, 3.5);
+            let arch_cost_mult = match b.base_archetype {
+                BridgeStructuralArchetype::Pre1975MultiSpanSimplySupported => 1.35,
+                BridgeStructuralArchetype::ConventionalContinuousConcrete => 1.00,
+                BridgeStructuralArchetype::SeismicallyRetrofittedCollar => 0.70,
+                BridgeStructuralArchetype::EssentialBaseIsolatedLifeline => 0.50,
+            };
+            // Capital retrofit cost ($M): column jackets + restrainers + seat extenders
+            let retrofit_cost_m = if b.is_retrofitted {
+                0.0
+            } else {
+                (3.8 * span_factor * arch_cost_mult).clamp(1.8, 28.0)
+            };
+
+            let closure_p = (b.mc_closure_rate_pct / 100.0).clamp(0.0, 1.0);
+            let repair_d = b.expected_repair_days.max(0.0);
+            let replacement_value_m = (18.0 * span_factor).clamp(8.0, 95.0);
+            // Expected direct structural damage fraction (Slight 3%, Mod 8%, Ext 25%, Comp 100%)
+            let direct_dmg_frac = (0.03 * b.mc_state_pcts[1]
+                + 0.08 * b.mc_state_pcts[2]
+                + 0.25 * b.mc_state_pcts[3]
+                + 1.00 * b.mc_state_pcts[4])
+                / 100.0;
+            let avoided_direct_m = if b.is_retrofitted {
+                0.0
+            } else {
+                replacement_value_m * direct_dmg_frac * eff
+            };
+            // Avoided regional detour & emergency-response downtime loss ($M)
+            let avoided_detour_m = if b.is_retrofitted {
+                0.0
+            } else {
+                closure_p * repair_d * day_loss_m * eff * (1.0 + 0.25 * (b.segment_ids.len() as f64).min(4.0))
+            };
+            let total_avoided_m = avoided_direct_m + avoided_detour_m;
+            let bcr = if retrofit_cost_m > 1e-6 {
+                total_avoided_m / retrofit_cost_m
+            } else {
+                0.0
+            };
+            let risk_share = (closure_p * repair_d.max(0.1)) / total_risk_weight;
+            let resilience_gain = if b.is_retrofitted {
+                0.0
+            } else {
+                baseline_loss_pct_days * risk_share * eff
+            };
+
+            BridgeRetrofitAndCrewEntry {
+                bridge_id: b.bridge_id,
+                bridge_label: b.label.clone(),
+                base_archetype: b.base_archetype,
+                already_retrofitted: b.is_retrofitted,
+                length_m: b.length_m,
+                retrofit_cost_m_usd: retrofit_cost_m,
+                closure_prob_day0_pct: b.mc_closure_rate_pct,
+                expected_repair_days: repair_d,
+                avoided_direct_repair_m_usd: avoided_direct_m,
+                avoided_detour_loss_m_usd: avoided_detour_m,
+                total_avoided_loss_m_usd: total_avoided_m,
+                benefit_cost_ratio: bcr,
+                resilience_gain_pct_days: resilience_gain,
+                selected_for_retrofit: false,
+                crew_priority_rank: 0,
+                assigned_crew: 0,
+                repair_start_day: 0.0,
+                repair_finish_day: 0.0,
+            }
+        })
+        .collect();
+
+    // Greedy BCR knapsack selection under capital budget
+    let mut bcr_order: Vec<usize> = (0..entries.len()).collect();
+    bcr_order.sort_by(|&a, &b| {
+        entries[b]
+            .benefit_cost_ratio
+            .partial_cmp(&entries[a].benefit_cost_ratio)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| entries[a].bridge_id.cmp(&entries[b].bridge_id))
+    });
+
+    let mut budget_spent = 0.0;
+    let mut total_avoided = 0.0;
+    let mut total_resilience_gain = 0.0;
+    let mut selected_count = 0usize;
+
+    for idx in bcr_order {
+        let e = &mut entries[idx];
+        if e.already_retrofitted || e.retrofit_cost_m_usd <= 1e-6 || e.benefit_cost_ratio <= 0.0 {
+            continue;
+        }
+        if budget_spent + e.retrofit_cost_m_usd <= budget + 1e-9 {
+            e.selected_for_retrofit = true;
+            budget_spent += e.retrofit_cost_m_usd;
+            total_avoided += e.total_avoided_loss_m_usd;
+            total_resilience_gain += e.resilience_gain_pct_days;
+            selected_count += 1;
+        }
+    }
+
+    let projected_loss_pct_days = (baseline_loss_pct_days - total_resilience_gain).max(0.0);
+    let projected_r90 = (100.0 - projected_loss_pct_days / 90.0).clamp(0.0, 100.0);
+    let portfolio_bcr = if budget_spent > 1e-6 {
+        total_avoided / budget_spent
+    } else {
+        0.0
+    };
+
+    // Post-earthquake parallel crew dispatch: Weighted Smith's Rule (w_i / p_i descending) vs. FIFO
+    let damaged_indices: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| (e.expected_repair_days > 0.05).then_some(i))
+        .collect();
+
+    // Weight w_i = post-earthquake closure probability * economic importance
+    let job_weight = |e: &BridgeRetrofitAndCrewEntry| -> f64 {
+        let post_mult = if e.selected_for_retrofit { 1.0 - eff } else { 1.0 };
+        ((e.closure_prob_day0_pct / 100.0) * post_mult).max(0.01) * (e.length_m / 100.0).clamp(0.5, 4.0)
+    };
+    let job_duration = |e: &BridgeRetrofitAndCrewEntry| -> f64 {
+        let post_mult = if e.selected_for_retrofit { 1.0 - eff * 0.65 } else { 1.0 };
+        (e.expected_repair_days * post_mult).max(0.1)
+    };
+
+    // 1. FIFO baseline (bridge_id ascending)
+    let mut fifo_crew_free = vec![0.0_f64; crews];
+    let mut fifo_weighted_flow = 0.0;
+    for &idx in &damaged_indices {
+        let mut best_c = 0usize;
+        for c in 1..crews {
+            if fifo_crew_free[c] < fifo_crew_free[best_c] {
+                best_c = c;
+            }
+        }
+        let finish = fifo_crew_free[best_c] + job_duration(&entries[idx]);
+        fifo_crew_free[best_c] = finish;
+        fifo_weighted_flow += job_weight(&entries[idx]) * finish;
+    }
+    let fifo_makespan_days = fifo_crew_free.iter().copied().fold(0.0_f64, f64::max);
+
+    // 2. Weighted Smith's Rule (w_i / p_i descending)
+    let mut smith_order = damaged_indices.clone();
+    smith_order.sort_by(|&a, &b| {
+        let ra = job_weight(&entries[a]) / job_duration(&entries[a]);
+        let rb = job_weight(&entries[b]) / job_duration(&entries[b]);
+        rb.partial_cmp(&ra)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| entries[a].bridge_id.cmp(&entries[b].bridge_id))
+    });
+
+    let mut prio_crew_free = vec![0.0_f64; crews];
+    let mut prio_weighted_flow = 0.0;
+    for (rank0, &idx) in smith_order.iter().enumerate() {
+        let mut best_c = 0usize;
+        for c in 1..crews {
+            if prio_crew_free[c] < prio_crew_free[best_c] {
+                best_c = c;
+            }
+        }
+        let start = prio_crew_free[best_c];
+        let dur = job_duration(&entries[idx]);
+        let finish = start + dur;
+        prio_crew_free[best_c] = finish;
+        prio_weighted_flow += job_weight(&entries[idx]) * finish;
+
+        let e = &mut entries[idx];
+        e.crew_priority_rank = rank0 + 1;
+        e.assigned_crew = best_c + 1;
+        e.repair_start_day = start;
+        e.repair_finish_day = finish;
+    }
+    let priority_makespan_days = prio_crew_free.iter().copied().fold(0.0_f64, f64::max);
+    let weighted_flow_reduction_pct = if fifo_weighted_flow > 1e-9 {
+        ((fifo_weighted_flow - prio_weighted_flow) / fifo_weighted_flow * 100.0).clamp(-50.0, 100.0)
+    } else {
+        0.0
+    };
+
+    // Sort output entries by BCR descending (unselected & retrofitted follow)
+    entries.sort_by(|a, b| {
+        b.selected_for_retrofit
+            .cmp(&a.selected_for_retrofit)
+            .then_with(|| {
+                b.benefit_cost_ratio
+                    .partial_cmp(&a.benefit_cost_ratio)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| a.bridge_id.cmp(&b.bridge_id))
+    });
+
+    SeismicRetrofitAndCrewReport {
+        budget_m_usd: budget,
+        budget_spent_m_usd: budget_spent,
+        repair_crews: crews,
+        total_bridges: entries.len(),
+        selected_retrofit_count: selected_count,
+        baseline_resilience_loss_pct_days: baseline_loss_pct_days,
+        projected_resilience_loss_pct_days: projected_loss_pct_days,
+        projected_bruneau_r90_pct: projected_r90,
+        total_avoided_loss_m_usd: total_avoided,
+        portfolio_bcr,
+        priority_makespan_days,
+        fifo_makespan_days,
+        weighted_flow_reduction_pct,
+        entries,
+    }
+}
+
+#[cfg(test)]
+mod retrofit_crew_tests {
+    use super::*;
+    use crate::osm::{builtin_riverfront_bridges_osm, parse_osm_xml_str};
+    use crate::SimulationWorld;
+
+    #[test]
+    fn retrofit_bcr_respects_budget_and_improves_resilience() {
+        let osm = parse_osm_xml_str(&builtin_riverfront_bridges_osm())
+            .expect("built-in riverfront bridges osm");
+        let mut world = SimulationWorld::new(RoadNetwork::compile(&osm));
+        let sited = world.solve_mclp_station_siting(&crate::mclp::MclpSitingConfig::default());
+        world.apply_mclp_siting_solution(&sited);
+
+        let scfg = SeismicScenarioConfig {
+            moment_magnitude_mw: 7.4,
+            rupture_standoff_km: 12.0,
+            monte_carlo_trials: 80,
+            ..SeismicScenarioConfig::default()
+        };
+        let mc = world.run_seismic_monte_carlo(&scfg);
+        let rcfg = SeismicRetrofitConfig {
+            budget_m_usd: 20.0,
+            repair_crews: 2,
+            ..SeismicRetrofitConfig::default()
+        };
+        let plan = optimize_seismic_retrofit_and_crew_schedule(&mc, &rcfg);
+
+        assert!(plan.budget_spent_m_usd <= rcfg.budget_m_usd + 1e-6);
+        assert!(plan.total_bridges == mc.bridge_count);
+        assert!(
+            plan.projected_bruneau_r90_pct >= mc.bruneau_resilience_index_90d_pct - 1e-9,
+            "Retrofit portfolio must not degrade 90-day Bruneau resilience"
+        );
+        let csv = plan.to_csv_string();
+        assert_eq!(csv.lines().count(), plan.entries.len() + 1);
+        assert!(csv.lines().next().unwrap_or("").contains("bcr"));
+    }
+
+    #[test]
+    fn weighted_smith_crew_schedule_reduces_or_matches_fifo_weighted_flow() {
+        let osm = parse_osm_xml_str(&builtin_riverfront_bridges_osm())
+            .expect("built-in riverfront bridges osm");
+        let mut world = SimulationWorld::new(RoadNetwork::compile(&osm));
+        let sited = world.solve_mclp_station_siting(&crate::mclp::MclpSitingConfig::default());
+        world.apply_mclp_siting_solution(&sited);
+
+        let scfg = SeismicScenarioConfig {
+            moment_magnitude_mw: 7.8,
+            rupture_standoff_km: 10.0,
+            monte_carlo_trials: 80,
+            ..SeismicScenarioConfig::default()
+        };
+        let mc = world.run_seismic_monte_carlo(&scfg);
+        let plan_1crew = optimize_seismic_retrofit_and_crew_schedule(
+            &mc,
+            &SeismicRetrofitConfig {
+                budget_m_usd: 0.0,
+                repair_crews: 1,
+                ..SeismicRetrofitConfig::default()
+            },
+        );
+        let plan_3crews = optimize_seismic_retrofit_and_crew_schedule(
+            &mc,
+            &SeismicRetrofitConfig {
+                budget_m_usd: 0.0,
+                repair_crews: 3,
+                ..SeismicRetrofitConfig::default()
+            },
+        );
+        // Single-machine Weighted Smith's Rule is provably optimal for sum(w_i * C_i)
+        assert!(
+            plan_1crew.weighted_flow_reduction_pct >= -1e-6,
+            "1-crew Smith's Rule must be <= FIFO weighted flow, got reduction {}%",
+            plan_1crew.weighted_flow_reduction_pct
+        );
+        assert!(
+            plan_3crews.priority_makespan_days <= plan_1crew.priority_makespan_days + 1e-6,
+            "More repair crews must not increase makespan"
+        );
+    }
+}

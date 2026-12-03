@@ -61,7 +61,8 @@ use ug_core::{
     PipelineFragilityLaw, CorridorFortificationReport, ResilienceScorecardDiffReport,
     ResilienceStressConfig, ResilienceStressReport, evaluate_multi_scenario_resilience_diff,
     plan_corridor_fortification_portfolio,
-    sample_ala_hazus_pgv_curves, sample_hazus_restoration_curves, SeismicMonteCarloReport,
+    sample_ala_hazus_pgv_curves, sample_hazus_restoration_curves,
+    optimize_seismic_retrofit_and_crew_schedule, SeismicMonteCarloReport, SeismicRetrofitConfig,
     SeismicScenarioConfig, pack_agents_into, pack_road_quads_into, parse_osm_xml_str, ControlMode,
     GpuCameraUniform, BoardingFareMode, BusCoachSpec, GpuAgentInstance, GpuPlumeComputeUniform,
     GpuRoadQuadInstance, GpuStagingArena,
@@ -417,6 +418,10 @@ pub struct UrbanGridGuiApp {
     seismic_csv_path: String,
     recovery_csv_path: String,
     pipeline_csv_path: String,
+    seismic_retrofit_budget_m: f64,
+    seismic_repair_crews: usize,
+    seismic_retrofit_csv_path: String,
+    seismic_retrofit_json_path: String,
     ffe_cfg: FfeConfig,
     latest_ffe_report: Option<FfeMonteCarloReport>,
     ffe_csv_path: String,
@@ -611,6 +616,10 @@ impl UrbanGridGuiApp {
             seismic_csv_path: "exports/seismic_bridge_fragility_mc.csv".to_string(),
             recovery_csv_path: "exports/hazus_recovery_curve_90d.csv".to_string(),
             pipeline_csv_path: "exports/ala_pipeline_fragility_mc.csv".to_string(),
+            seismic_retrofit_budget_m: 25.0,
+            seismic_repair_crews: 2,
+            seismic_retrofit_csv_path: "exports/seismic_retrofit_bcr_schedule.csv".to_string(),
+            seismic_retrofit_json_path: "exports/seismic_retrofit_bcr_schedule.json".to_string(),
             ffe_cfg: FfeConfig::default(),
             latest_ffe_report: None,
             ffe_csv_path: "exports/ffe_conflagration_risk.csv".to_string(),
@@ -1067,7 +1076,7 @@ impl UrbanGridGuiApp {
                     Option<StressSubMode>,
                     HeatmapLayer,
                     ViewportTool,
-                ); 30] = [
+                ); 31] = [
                     (
                         "Traffic & Signals",
                         "Signal Control, Max-Pressure & EVP Green-Wave Preemption",
@@ -1151,6 +1160,14 @@ impl UrbanGridGuiApp {
                     (
                         "Seismic Monte Carlo",
                         "Hazus Bridge Fragility, ALA PGV Buried Pipes & 90-Day Restoration",
+                        DockTab::ResilienceStress,
+                        Some(StressSubMode::SeismicMonteCarlo),
+                        HeatmapLayer::EmergencyResponse4Min,
+                        ViewportTool::Inspect,
+                    ),
+                    (
+                        "Seismic Retrofit BCR & Crews",
+                        "Bruneau 90-Day Bridge Retrofit BCR Portfolio & Weighted Smith's-Rule Repair Crews",
                         DockTab::ResilienceStress,
                         Some(StressSubMode::SeismicMonteCarlo),
                         HeatmapLayer::EmergencyResponse4Min,
@@ -6167,6 +6184,125 @@ Closed: E[B]={:.2} (P90={} br) | P(Cov>={:.0}%) = {:.1}%",
                                             }
                                         });
                                 }
+
+                                // Bruneau (2003) / Bocchini-Frangopol (2012) Retrofit BCR & Smith's-Rule Repair Crew Scheduler
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Seismic Bridge Retrofit BCR & Repair Crew Scheduler",
+                                    )
+                                    .strong()
+                                    .color(Color32::from_rgb(56, 189, 248)),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.seismic_retrofit_budget_m,
+                                            0.0..=100.0,
+                                        )
+                                        .step_by(2.5)
+                                        .text("Budget ($M)"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut self.seismic_repair_crews, 1..=6)
+                                            .text("Crews"),
+                                    );
+                                });
+                                let rcfg = SeismicRetrofitConfig {
+                                    budget_m_usd: self.seismic_retrofit_budget_m,
+                                    repair_crews: self.seismic_repair_crews,
+                                    ..SeismicRetrofitConfig::default()
+                                };
+                                let rplan =
+                                    optimize_seismic_retrofit_and_crew_schedule(&mcrep, &rcfg);
+                                ui.monospace(format!(
+                                    "Retrofit: {}/{} br | Spent ${:.1}M/${:.1}M | Avoided ${:.1}M | BCR {:.2}x\nR90: {:.1}% -> {:.1}% | Crews ({}): {:.1}d vs FIFO {:.1}d (Flow {:+.1}%)",
+                                    rplan.selected_retrofit_count,
+                                    rplan.total_bridges,
+                                    rplan.budget_spent_m_usd,
+                                    rplan.budget_m_usd,
+                                    rplan.total_avoided_loss_m_usd,
+                                    rplan.portfolio_bcr,
+                                    mcrep.bruneau_resilience_index_90d_pct,
+                                    rplan.projected_bruneau_r90_pct,
+                                    rplan.repair_crews,
+                                    rplan.priority_makespan_days,
+                                    rplan.fifo_makespan_days,
+                                    rplan.weighted_flow_reduction_pct
+                                ));
+                                egui::Grid::new("seismic_retrofit_bcr_grid")
+                                    .striped(true)
+                                    .spacing([6.0, 2.5])
+                                    .show(ui, |ui| {
+                                        ui.strong("Bridge");
+                                        ui.strong("Cost");
+                                        ui.strong("BCR");
+                                        ui.strong("Plan");
+                                        ui.strong("Crew");
+                                        ui.end_row();
+                                        for e in rplan.entries.iter().take(6) {
+                                            ui.small(&e.bridge_label);
+                                            ui.monospace(format!("${:.1}M", e.retrofit_cost_m_usd));
+                                            ui.monospace(format!("{:.2}x", e.benefit_cost_ratio));
+                                            let (lbl, col) = if e.selected_for_retrofit {
+                                                ("RETRO", Color32::from_rgb(52, 211, 153))
+                                            } else if e.already_retrofitted {
+                                                ("DONE", Color32::from_rgb(56, 189, 248))
+                                            } else {
+                                                ("Hold", Color32::GRAY)
+                                            };
+                                            ui.colored_label(col, lbl);
+                                            ui.monospace(if e.assigned_crew > 0 {
+                                                format!(
+                                                    "C{} {:.0}-{:.0}d",
+                                                    e.assigned_crew,
+                                                    e.repair_start_day,
+                                                    e.repair_finish_day
+                                                )
+                                            } else {
+                                                "-".to_string()
+                                            });
+                                            ui.end_row();
+                                        }
+                                    });
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.small_button("Export Retrofit BCR CSV").clicked() {
+                                        let p = std::path::PathBuf::from(
+                                            self.seismic_retrofit_csv_path.trim(),
+                                        );
+                                        match rplan.export_csv_path(&p) {
+                                            Ok(n) => self.set_io_ok(format!(
+                                                "Exported {n} retrofit BCR & crew rows -> {}",
+                                                p.display()
+                                            )),
+                                            Err(e) => {
+                                                self.set_io_err(format!("Retrofit CSV error: {e}"))
+                                            }
+                                        }
+                                    }
+                                    if ui.small_button("Export Retrofit BCR JSON").clicked() {
+                                        let p = std::path::PathBuf::from(
+                                            self.seismic_retrofit_json_path.trim(),
+                                        );
+                                        if let Some(parent) = p.parent() {
+                                            if !parent.as_os_str().is_empty() {
+                                                let _ = std::fs::create_dir_all(parent);
+                                            }
+                                        }
+                                        match serde_json::to_string_pretty(&rplan)
+                                            .map_err(|e| std::io::Error::other(e.to_string()))
+                                            .and_then(|s| std::fs::write(&p, s))
+                                        {
+                                            Ok(()) => self.set_io_ok(format!(
+                                                "Exported retrofit BCR & crew JSON -> {}",
+                                                p.display()
+                                            )),
+                                            Err(e) => {
+                                                self.set_io_err(format!("Retrofit JSON error: {e}"))
+                                            }
+                                        }
+                                    }
+                                });
 
                                 ui.horizontal_wrapped(|ui| {
                                     if ui

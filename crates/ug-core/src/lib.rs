@@ -206,12 +206,14 @@ pub use network::{
 };
 pub use seismic_mc::{
     ala_hazus_pipe_repair_rate_per_km, enumerate_seismic_bridge_inventory,
-    median_pgv_cm_s_from_sa10, normal_cdf_phi, run_seismic_monte_carlo_simulation,
-    sample_ala_hazus_pgv_curves, sample_hazus_restoration_curves, BridgeStructuralArchetype,
+    median_pgv_cm_s_from_sa10, normal_cdf_phi, optimize_seismic_retrofit_and_crew_schedule,
+    run_seismic_monte_carlo_simulation, sample_ala_hazus_pgv_curves,
+    sample_hazus_restoration_curves, BridgeRetrofitAndCrewEntry, BridgeStructuralArchetype,
     BuriedPipeMaterialClass, MonteCarloTrialSummary, PipelineFragilityLaw, RecoveryEpochSummary,
     SeismicBridgeAsset, SeismicDamageState, SeismicMonteCarloReport, SeismicPipelineAssetSummary,
-    SeismicScenarioConfig, HAZUS_BENCHMARK_DAYS, RECOVERY_TIMELINE_CSV_HEADER,
-    RECOVERY_TIMELINE_DAYS, SEISMIC_BRIDGE_CSV_HEADER, SEISMIC_PIPELINE_CSV_HEADER,
+    SeismicRetrofitAndCrewReport, SeismicRetrofitConfig, SeismicScenarioConfig,
+    HAZUS_BENCHMARK_DAYS, RECOVERY_TIMELINE_CSV_HEADER, RECOVERY_TIMELINE_DAYS,
+    SEISMIC_BRIDGE_CSV_HEADER, SEISMIC_PIPELINE_CSV_HEADER, SEISMIC_RETROFIT_CSV_HEADER,
 };
 pub use resilience::{
     enumerate_corridor_closure_units, evaluate_multi_scenario_resilience_diff,

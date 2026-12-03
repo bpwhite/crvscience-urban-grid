@@ -28,6 +28,9 @@
 # Run full workspace unit & headless validation suite
 cargo test --workspace --release
 
+# Run seismic bridge fragility Monte Carlo with Bruneau-triangle retrofit BCR optimization & Weighted Smith's-Rule repair crew scheduling
+cargo run --release -- seismic-mc --scenario riverfront-bridges --mw 7.4 --retrofit-budget-m 25 --repair-crews 2 --retrofit-csv-out exports/seismic_retrofit_bcr.csv --retrofit-json-out exports/seismic_retrofit_bcr.json
+
 # Run arterial bridge closure stress-test with budget-K corridor fortification & 3-grid utility protection
 cargo run --release -- stress-test --scenario riverfront-bridges --fortify-budget 3 --fortify-csv exports/corridor_fortification.csv --fortify-json exports/corridor_fortification.json
 
@@ -51,7 +54,8 @@ Core CLI subcommands: `gui`, `tui`, `simulate`, `compare`, `batch`, `resilience-
 
 ## Scientific Accuracy & Validation Metrics
 
-- **Workspace Verification**: `cargo test --workspace --release` (`69 passed; 0 failed`: `54` `ug-core` unit tests, `3` `headless_validation` benchmarks, `12` `ug-app` unit/GUI tests; `#![forbid(unsafe_code)]` core with `0` non-test `.unwrap()` calls).
+- **Workspace Verification**: `cargo test --workspace --release` (`71 passed; 0 failed`: `56` `ug-core` unit tests, `3` `headless_validation` benchmarks, `12` `ug-app` unit/GUI tests; `#![forbid(unsafe_code)]` core with `0` non-test `.unwrap()` calls).
+- **Seismic Retrofit BCR & Repair Crew Scheduler (`seismic_mc.rs`, `Seismic MC` & `Ctrl+K`)**: `optimize_seismic_retrofit_and_crew_schedule` ranks unretrofitted bridges by Benefit-Cost Ratio (`BCR`) under a capital budget (`$M`) to project Bruneau 90-day Resilience Index (`R90`) gains and schedules parallel heavy bridge-repair crews via Weighted Smith's Rule (`w_i / p_i`) vs. FIFO, wired to `seismic-mc --retrofit-budget-m --repair-crews --retrofit-csv-out --retrofit-json-out`, the GUI **Seismic MC** panel, and `Ctrl+K`.
 - **24h Duck-Curve & N-1 Substation Microgrid Audit (`utilities.rs`, `Utilities` & `Ctrl+K`)**: `evaluate_utility_24h_and_contingency_audit` sweeps 24-hour coupled solar PV duck-curve / EV charging ramps, 20-psi fire-hydrant pressure, and EPA RDII sewer `d/D` alongside exhaustive N-1 substation trip cascades (grid-only vs. microgrid/diesel backup recovery) with CLI (`utilities --sweep-24h --diurnal-csv-out --contingency-csv-out --json-out`), GUI **24h Duck-Curve & N-1** panel, and `Ctrl+K` quick-jump execution.
 - **Corridor Fortification & Palette Navigation (`resilience.rs`, `gui.rs`)**: `plan_corridor_fortification_portfolio` implements Church-Scaparra-Middleton budget-`K` bridge/arterial hardening coupled with 3-grid utility lifeline protection (`stress-test --fortify-budget` CLI/CSV/JSON + `N-1/N-2` GUI panel), and `Ctrl+K` Command Palette adds `ArrowUp`/`ArrowDown` cursor selection.
 - **Active-Graph 15-Min Routing & Acoustic Noise (`environment.rs`)**: Routes parcel 15-minute accessibility strictly across open road/bridge links (`!seg.closed`), lowering `access_15min_pct` cleanly when all river bridges close; corridor `noise_dba` scales physically with open lane density, fleet heavy mix, and rolling speed `(v_kph / 35)^2.4`.

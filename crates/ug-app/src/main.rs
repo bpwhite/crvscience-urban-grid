@@ -33,7 +33,7 @@ use ug_core::{
     builtin_riverfront_bridges_osm, builtin_roundabout_osm,
     evaluate_multi_scenario_resilience_diff, evaluate_utility_24h_and_contingency_audit,
     load_osm_path, parse_osm_xml_str,
-    plan_corridor_fortification_portfolio,
+    plan_corridor_fortification_portfolio, optimize_seismic_retrofit_and_crew_schedule,
     BatchExperimentConfig, BusynessModel, DisruptionInterdictionDepth, DiurnalDispatchRegime,
     DiurnalProfileConfig, DiurnalWindowPreset, HypercubeConfig, HypercubeQueueDiscipline,
     MclpSitingConfig, RedistrictingConfig, RedistrictingObjectiveMode,
@@ -54,7 +54,7 @@ use ug_core::{
     EvacuationStagingStrategy, FfeConfig, FfeIgnitionModel, ShelterSitingAndRoutingPolicy,
     HospitalSurgeConfig, MedevacAvionicsRegime, PipelineFragilityLaw, PlumePhysicsParams,
     ResilienceStressConfig, RoadNetwork, RotorcraftAirframeClass,
-    SeismicScenarioConfig, SimulationWorld, SitingObjectiveModel, UtilityGridsConfig,
+    SeismicRetrofitConfig, SeismicScenarioConfig, SimulationWorld, SitingObjectiveModel, UtilityGridsConfig,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -485,6 +485,18 @@ enum Commands {
         pipeline_csv_out: Option<PathBuf>,
         #[arg(long)]
         json_out: Option<PathBuf>,
+        /// Optional capital budget (`$M`) for Bruneau-triangle seismic bridge retrofit BCR portfolio optimization.
+        #[arg(long)]
+        retrofit_budget_m: Option<f64>,
+        /// Number of parallel post-earthquake bridge-repair crews for Weighted Smith's-Rule scheduling.
+        #[arg(long, default_value_t = 2)]
+        repair_crews: usize,
+        /// Optional CSV output path for the seismic retrofit BCR & crew dispatch schedule.
+        #[arg(long)]
+        retrofit_csv_out: Option<PathBuf>,
+        /// Optional JSON output path for the seismic retrofit BCR & crew dispatch report.
+        #[arg(long)]
+        retrofit_json_out: Option<PathBuf>,
     },
     /// Solve Larson (1974) exact 2^N M/M/N spatial hypercube queueing equations for heterogeneous per-unit busy fractions
     Hypercube {
@@ -1634,6 +1646,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             recovery_csv_out,
             pipeline_csv_out,
             json_out,
+            retrofit_budget_m,
+            repair_crews,
+            retrofit_csv_out,
+            retrofit_json_out,
         } => {
             let mut world =
                 build_world(scenario, osm.as_ref(), None, load_snapshot.as_ref(), Some(800))?;
@@ -1754,6 +1770,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 fs::write(jout, serde_json::to_string_pretty(&rep)?)?;
+            }
+            if retrofit_budget_m.is_some()
+                || retrofit_csv_out.is_some()
+                || retrofit_json_out.is_some()
+            {
+                let rcfg = SeismicRetrofitConfig {
+                    budget_m_usd: retrofit_budget_m.unwrap_or(25.0),
+                    repair_crews: repair_crews.max(1),
+                    ..SeismicRetrofitConfig::default()
+                };
+                let rplan = optimize_seismic_retrofit_and_crew_schedule(&rep, &rcfg);
+                println!(
+                    "  Retrofit BCR Portfolio (Budget ${:.1}M | Spent ${:.1}M | {} of {} bridges): Avoided ${:.1}M | BCR {:.2}x | R90 {:.1}% -> {:.1}%",
+                    rplan.budget_m_usd,
+                    rplan.budget_spent_m_usd,
+                    rplan.selected_retrofit_count,
+                    rplan.total_bridges,
+                    rplan.total_avoided_loss_m_usd,
+                    rplan.portfolio_bcr,
+                    rep.bruneau_resilience_index_90d_pct,
+                    rplan.projected_bruneau_r90_pct
+                );
+                println!(
+                    "  Repair Crew Schedule ({} crews, Smith's Rule): Makespan {:.1} d (FIFO {:.1} d) | Weighted Downtime Reduction {:+.1}%",
+                    rplan.repair_crews,
+                    rplan.priority_makespan_days,
+                    rplan.fifo_makespan_days,
+                    rplan.weighted_flow_reduction_pct
+                );
+                for e in rplan.entries.iter().take(6) {
+                    println!(
+                        "    [{}] #{:<2} {:<24} | Cost ${:>4.1}M | Avoid ${:>5.1}M | BCR {:>4.2}x | Crew #{} ({:.1}->{:.1} d)",
+                        if e.selected_for_retrofit { "RETRO" } else { "     " },
+                        e.bridge_id + 1,
+                        e.bridge_label,
+                        e.retrofit_cost_m_usd,
+                        e.total_avoided_loss_m_usd,
+                        e.benefit_cost_ratio,
+                        e.assigned_crew,
+                        e.repair_start_day,
+                        e.repair_finish_day
+                    );
+                }
+                if let Some(rcsv) = retrofit_csv_out {
+                    let n = rplan.export_csv_path(&rcsv)?;
+                    println!("Exported {n} retrofit BCR & crew rows -> {:?}", rcsv);
+                }
+                if let Some(rjson) = retrofit_json_out {
+                    if let Some(parent) = rjson.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent)?;
+                        }
+                    }
+                    fs::write(rjson, serde_json::to_string_pretty(&rplan)?)?;
+                }
             }
         }
         Commands::Hypercube {
