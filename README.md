@@ -28,6 +28,9 @@
 # Run full workspace unit & headless validation suite
 cargo test --workspace --release
 
+# Run post-earthquake hospital ED surge Monte Carlo with ASPR/DMAT ACS surge-bed allocation & inter-hospital transfer optimization
+cargo run --release -- surge --scenario riverfront-bridges --mw 7.6 --acs-beds 40 --transfer-ambulances 8 --acs-csv-out exports/hospital_acs_allocation.csv --transfer-csv-out exports/hospital_transfer_plan.csv --plan-json-out exports/hospital_acs_transfer_plan.json
+
 # Run seismic bridge fragility Monte Carlo with Bruneau-triangle retrofit BCR optimization & Weighted Smith's-Rule repair crew scheduling
 cargo run --release -- seismic-mc --scenario riverfront-bridges --mw 7.4 --retrofit-budget-m 25 --repair-crews 2 --retrofit-csv-out exports/seismic_retrofit_bcr.csv --retrofit-json-out exports/seismic_retrofit_bcr.json
 
@@ -54,7 +57,8 @@ Core CLI subcommands: `gui`, `tui`, `simulate`, `compare`, `batch`, `resilience-
 
 ## Scientific Accuracy & Validation Metrics
 
-- **Workspace Verification**: `cargo test --workspace --release` (`71 passed; 0 failed`: `56` `ug-core` unit tests, `3` `headless_validation` benchmarks, `12` `ug-app` unit/GUI tests; `#![forbid(unsafe_code)]` core with `0` non-test `.unwrap()` calls).
+- **Workspace Verification**: `cargo test --workspace --release` (`73 passed; 0 failed`: `58` `ug-core` unit tests, `3` `headless_validation` benchmarks, `12` `ug-app` unit/GUI tests; `#![forbid(unsafe_code)]` core with `0` non-test `.unwrap()` calls).
+- **ASPR/DMAT ACS Surge-Bed & Inter-Hospital Transfer Optimizer (`hospital_surge.rs`, `ED Surge` & `Ctrl+K`)**: `optimize_hospital_surge_transfers_and_acs` couples greedy marginal-benefit `DMAT`/`ACS` tent-bed allocation with spatial-network inter-hospital load-balancing ambulance transfers to project Red/Burn ED wait reduction, Golden-Hour survival lift, and estimated lives saved, wired to `surge --acs-beds --transfer-ambulances --acs-csv-out --transfer-csv-out --plan-json-out`, the GUI **ED Surge** panel, and `Ctrl+K`.
 - **Seismic Retrofit BCR & Repair Crew Scheduler (`seismic_mc.rs`, `Seismic MC` & `Ctrl+K`)**: `optimize_seismic_retrofit_and_crew_schedule` ranks unretrofitted bridges by Benefit-Cost Ratio (`BCR`) under a capital budget (`$M`) to project Bruneau 90-day Resilience Index (`R90`) gains and schedules parallel heavy bridge-repair crews via Weighted Smith's Rule (`w_i / p_i`) vs. FIFO, wired to `seismic-mc --retrofit-budget-m --repair-crews --retrofit-csv-out --retrofit-json-out`, the GUI **Seismic MC** panel, and `Ctrl+K`.
 - **24h Duck-Curve & N-1 Substation Microgrid Audit (`utilities.rs`, `Utilities` & `Ctrl+K`)**: `evaluate_utility_24h_and_contingency_audit` sweeps 24-hour coupled solar PV duck-curve / EV charging ramps, 20-psi fire-hydrant pressure, and EPA RDII sewer `d/D` alongside exhaustive N-1 substation trip cascades (grid-only vs. microgrid/diesel backup recovery) with CLI (`utilities --sweep-24h --diurnal-csv-out --contingency-csv-out --json-out`), GUI **24h Duck-Curve & N-1** panel, and `Ctrl+K` quick-jump execution.
 - **Corridor Fortification & Palette Navigation (`resilience.rs`, `gui.rs`)**: `plan_corridor_fortification_portfolio` implements Church-Scaparra-Middleton budget-`K` bridge/arterial hardening coupled with 3-grid utility lifeline protection (`stress-test --fortify-budget` CLI/CSV/JSON + `N-1/N-2` GUI panel), and `Ctrl+K` Command Palette adds `ArrowUp`/`ArrowDown` cursor selection.

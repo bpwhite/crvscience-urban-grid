@@ -54,6 +54,8 @@ use std::time::Instant;
 
 pub const HOSPITAL_SURGE_FACILITY_CSV_HEADER: &str = "hospital_id,name,designation,retrofitted,baseline_ed_bays,mean_functional_ed_bays,mean_functional_burn_beds,mean_functionality_pct,water_20psi_ok_pct,ambulance_arrivals,walkin_arrivals,diverted_out_ambulances,peak_ed_utilization_pct,mean_red_burn_wait_min,mean_yellow_wait_min,time_on_diversion_pct";
 pub const HOSPITAL_SURGE_PARCEL_CSV_HEADER: &str = "parcel_id,zone_code,expected_red_trauma,expected_burn_critical,expected_yellow_delayed,expected_green_walkin,primary_hospital_id,diversion_prob_pct,mean_red_burn_treat_min,golden_hour_pct";
+pub const HOSPITAL_TRANSFER_CSV_HEADER: &str = "from_hospital_id,from_name,to_hospital_id,to_name,patients_transferred,distance_km,round_trip_min,wait_reduction_min,receiving_post_util_pct";
+pub const HOSPITAL_ACS_CSV_HEADER: &str = "hospital_id,name,designation,baseline_functional_bays,acs_beds_allocated,baseline_util_pct,post_util_pct,baseline_wait_min,post_wait_min,wait_saved_min";
 
 const SQFT_PER_M2: f64 = 10.763_910_4;
 
@@ -2091,5 +2093,512 @@ pub fn run_hospital_surge_monte_carlo(
         hospital_rows,
         parcel_rows,
         solve_time_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+/// Configuration for ASPR/TRACIE Alternate Care Site (`ACS`) / `DMAT` surge-bed allocation
+/// and spatial-network inter-hospital load-balancing ambulance transfers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HospitalTransferAcsConfig {
+    /// Total portable `DMAT`/`ACS` surge beds available across the metro region.
+    pub acs_bed_budget: usize,
+    /// Beds deployed per mobile `DMAT` tent module (default 5 beds/module).
+    pub acs_module_size: usize,
+    /// Dedicated inter-hospital transfer ambulances available during the surge window.
+    pub transfer_ambulance_fleet: usize,
+    /// Active transfer operational window in hours.
+    pub transfer_window_hours: f64,
+    /// Receiving hospital utilization ceiling (`%`) during inter-hospital load-balancing.
+    pub target_max_util_pct: f64,
+}
+
+impl Default for HospitalTransferAcsConfig {
+    fn default() -> Self {
+        Self {
+            acs_bed_budget: 40,
+            acs_module_size: 5,
+            transfer_ambulance_fleet: 8,
+            transfer_window_hours: 6.0,
+            target_max_util_pct: 95.0,
+        }
+    }
+}
+
+/// Directed inter-hospital load-balancing transfer corridor between an overloaded ED
+/// and an underutilized receiving hospital.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InterHospitalTransferEdge {
+    pub from_hospital_id: usize,
+    pub from_name: String,
+    pub to_hospital_id: usize,
+    pub to_name: String,
+    pub patients_transferred: f64,
+    pub distance_km: f64,
+    pub round_trip_min: f64,
+    pub wait_reduction_min: f64,
+    pub receiving_post_util_pct: f64,
+}
+
+/// Per-hospital `ACS`/`DMAT` surge-bed allocation & post-intervention ED performance row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcsBedAllocationRow {
+    pub hospital_id: usize,
+    pub name: String,
+    pub designation: HospitalTraumaDesignation,
+    pub baseline_functional_bays: f64,
+    pub acs_beds_allocated: usize,
+    pub baseline_util_pct: f64,
+    pub post_util_pct: f64,
+    pub baseline_wait_min: f64,
+    pub post_wait_min: f64,
+    pub wait_saved_min: f64,
+}
+
+/// Integrated post-earthquake `ACS`/`DMAT` surge-bed allocation and inter-hospital
+/// load-balancing transfer optimization report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HospitalTransferAcsReport {
+    pub config: HospitalTransferAcsConfig,
+    pub total_hospitals: usize,
+    pub overloaded_hospitals_before: usize,
+    pub overloaded_hospitals_after: usize,
+    pub total_patients_transferred: f64,
+    pub total_acs_beds_allocated: usize,
+    pub baseline_mean_red_burn_wait_min: f64,
+    pub projected_mean_red_burn_wait_min: f64,
+    pub baseline_golden_hour_pct: f64,
+    pub projected_golden_hour_pct: f64,
+    pub baseline_preventable_deaths: f64,
+    pub projected_preventable_deaths: f64,
+    pub estimated_lives_saved: f64,
+    pub transfers: Vec<InterHospitalTransferEdge>,
+    pub acs_allocations: Vec<AcsBedAllocationRow>,
+}
+
+impl HospitalTransferAcsReport {
+    pub fn to_transfer_csv_string(&self) -> String {
+        let mut out = String::with_capacity(self.transfers.len() * 110 + 160);
+        out.push_str(HOSPITAL_TRANSFER_CSV_HEADER);
+        out.push('\n');
+        for t in &self.transfers {
+            out.push_str(&format!(
+                "{},\"{}\",{},\"{}\",{:.2},{:.2},{:.1},{:.2},{:.1}\n",
+                t.from_hospital_id,
+                t.from_name.replace('"', "'"),
+                t.to_hospital_id,
+                t.to_name.replace('"', "'"),
+                t.patients_transferred,
+                t.distance_km,
+                t.round_trip_min,
+                t.wait_reduction_min,
+                t.receiving_post_util_pct
+            ));
+        }
+        out
+    }
+
+    pub fn to_acs_csv_string(&self) -> String {
+        let mut out = String::with_capacity(self.acs_allocations.len() * 120 + 160);
+        out.push_str(HOSPITAL_ACS_CSV_HEADER);
+        out.push('\n');
+        for a in &self.acs_allocations {
+            out.push_str(&format!(
+                "{},\"{}\",{},{:.2},{},{:.1},{:.1},{:.2},{:.2},{:.2}\n",
+                a.hospital_id,
+                a.name.replace('"', "'"),
+                a.designation.short_label(),
+                a.baseline_functional_bays,
+                a.acs_beds_allocated,
+                a.baseline_util_pct,
+                a.post_util_pct,
+                a.baseline_wait_min,
+                a.post_wait_min,
+                a.wait_saved_min
+            ));
+        }
+        out
+    }
+
+    pub fn export_transfer_csv_path(&self, path: &Path) -> io::Result<usize> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let csv = self.to_transfer_csv_string();
+        let bytes = csv.len();
+        fs::write(path, csv)?;
+        Ok(bytes)
+    }
+
+    pub fn export_acs_csv_path(&self, path: &Path) -> io::Result<usize> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let csv = self.to_acs_csv_string();
+        let bytes = csv.len();
+        fs::write(path, csv)?;
+        Ok(bytes)
+    }
+
+    pub fn export_json_path(&self, path: &Path) -> io::Result<usize> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let bytes = json.len();
+        fs::write(path, json)?;
+        Ok(bytes)
+    }
+}
+
+/// Optimizes post-earthquake hospital surge response via two coupled stages:
+/// 1. Greedy marginal-benefit allocation of `ASPR`/`DMAT` Alternate Care Site (`ACS`) tent beds
+///    to hospitals with the highest patient-weighted ED wait-time reduction per module.
+/// 2. Spatial-network inter-hospital load-balancing ambulance transfers from overloaded EDs
+///    (`util > target_max_util_pct`) to underutilized receiving facilities, maximizing wait
+///    reduction per ambulance round-trip minute.
+pub fn optimize_hospital_surge_transfers_and_acs(
+    report: &HospitalSurgeMonteCarloReport,
+    cfg: &HospitalTransferAcsConfig,
+) -> HospitalTransferAcsReport {
+    let n = report.hospital_rows.len();
+    let target_util = cfg.target_max_util_pct.clamp(50.0, 110.0);
+    let module_size = cfg.acs_module_size.max(1);
+    let mut eff_bays: Vec<f64> = report
+        .hospital_rows
+        .iter()
+        .map(|h| h.mean_functional_ed_bays.max(0.5))
+        .collect();
+    let mut cur_util: Vec<f64> = report
+        .hospital_rows
+        .iter()
+        .map(|h| h.peak_ed_utilization_pct.max(0.0))
+        .collect();
+    let mut cur_wait: Vec<f64> = report
+        .hospital_rows
+        .iter()
+        .map(|h| h.mean_red_burn_wait_min.max(0.0))
+        .collect();
+    let mut acs_alloc: Vec<usize> = vec![0; n];
+    let demand_weights: Vec<f64> = report
+        .hospital_rows
+        .iter()
+        .map(|h| (h.expected_ambulance_arrivals + 0.35 * h.expected_walkin_arrivals).max(1.0))
+        .collect();
+
+    let overloaded_before = cur_util.iter().filter(|&&u| u > target_util).count();
+
+    // Stage 1: Greedy marginal-benefit DMAT/ACS module allocation
+    let mut remaining_beds = cfg.acs_bed_budget;
+    while remaining_beds > 0 && n > 0 {
+        let step_beds = remaining_beds.min(module_size);
+        let mut best_idx: Option<usize> = None;
+        let mut best_gain = 0.0_f64;
+
+        for i in 0..n {
+            if cur_util[i] <= 45.0 && cur_wait[i] <= 2.0 {
+                continue;
+            }
+            let old_bays = eff_bays[i].max(0.5);
+            let new_bays = old_bays + step_beds as f64;
+            let ratio = old_bays / new_bays;
+            let new_wait = cur_wait[i] * ratio.powf(1.35);
+            let wait_saved = (cur_wait[i] - new_wait).max(0.0);
+            let util_relief = (cur_util[i] - cur_util[i] * ratio).max(0.0);
+            let gain = (wait_saved * 2.5 + util_relief * 0.25) * demand_weights[i];
+            if gain > best_gain {
+                best_gain = gain;
+                best_idx = Some(i);
+            }
+        }
+
+        if let Some(i) = best_idx {
+            let old_bays = eff_bays[i].max(0.5);
+            let new_bays = old_bays + step_beds as f64;
+            let ratio = old_bays / new_bays;
+            eff_bays[i] = new_bays;
+            cur_util[i] *= ratio;
+            cur_wait[i] *= ratio.powf(1.35);
+            acs_alloc[i] += step_beds;
+            remaining_beds -= step_beds;
+        } else {
+            break;
+        }
+    }
+
+    // Stage 2: Spatial-network inter-hospital load-balancing transfers
+    let mut remaining_amb_min =
+        (cfg.transfer_ambulance_fleet as f64) * cfg.transfer_window_hours.clamp(0.5, 24.0) * 60.0;
+    let mut transfers: Vec<InterHospitalTransferEdge> = Vec::new();
+    let mut total_transferred = 0.0_f64;
+
+    // Iterative greedy matching: overloaded sender -> underutilized receiver
+    for _ in 0..(n * 2).max(1) {
+        if remaining_amb_min < 20.0 || n < 2 {
+            break;
+        }
+        let mut best_pair: Option<(usize, usize, f64, f64, f64, f64)> = None;
+        let mut best_score = 0.0_f64;
+
+        for s in 0..n {
+            if cur_util[s] <= target_util {
+                continue;
+            }
+            let excess_patients = ((cur_util[s] - target_util) / 100.0) * eff_bays[s] * 1.4;
+            if excess_patients < 0.5 {
+                continue;
+            }
+            for r in 0..n {
+                if s == r || cur_util[r] >= target_util - 2.0 || eff_bays[r] < 1.0 {
+                    continue;
+                }
+                let slack_patients = ((target_util - cur_util[r]) / 100.0) * eff_bays[r] * 1.4;
+                if slack_patients < 0.5 {
+                    continue;
+                }
+                let p_s = report.hospital_rows[s].world_pos;
+                let p_r = report.hospital_rows[r].world_pos;
+                let dist_km = ((p_s.x - p_r.x).hypot(p_s.y - p_r.y) / 1000.0).max(0.8);
+                // Post-earthquake congested ambulance speed ~32 km/h + 18 min loading/handoff
+                let round_trip_min = 2.0 * (dist_km / 32.0) * 60.0 + 18.0;
+                let max_by_fleet = (remaining_amb_min / round_trip_min).floor();
+                let transfer_n = excess_patients.min(slack_patients).min(max_by_fleet);
+                if transfer_n < 0.5 {
+                    continue;
+                }
+                let frac_relieved = (transfer_n / (eff_bays[s] * 1.4).max(1.0)).min(0.65);
+                let wait_red = (cur_wait[s] * frac_relieved * 1.15).max(0.0);
+                let score = (wait_red * transfer_n) / round_trip_min.max(1.0);
+                if score > best_score {
+                    best_score = score;
+                    best_pair = Some((s, r, transfer_n, dist_km, round_trip_min, wait_red));
+                }
+            }
+        }
+
+        if let Some((s, r, transfer_n, dist_km, round_trip_min, wait_red)) = best_pair {
+            let sender_util_drop = (transfer_n / (eff_bays[s] * 1.4).max(1.0)) * 100.0;
+            let recv_util_add = (transfer_n / (eff_bays[r] * 1.4).max(1.0)) * 100.0;
+            cur_util[s] = (cur_util[s] - sender_util_drop).max(0.0);
+            cur_util[r] = (cur_util[r] + recv_util_add).min(target_util);
+            cur_wait[s] = (cur_wait[s] - wait_red).max(0.0);
+            cur_wait[r] += wait_red * 0.15;
+            remaining_amb_min = (remaining_amb_min - transfer_n * round_trip_min).max(0.0);
+            total_transferred += transfer_n;
+
+            transfers.push(InterHospitalTransferEdge {
+                from_hospital_id: report.hospital_rows[s].hospital_id,
+                from_name: report.hospital_rows[s].name.clone(),
+                to_hospital_id: report.hospital_rows[r].hospital_id,
+                to_name: report.hospital_rows[r].name.clone(),
+                patients_transferred: transfer_n,
+                distance_km: dist_km,
+                round_trip_min,
+                wait_reduction_min: wait_red,
+                receiving_post_util_pct: cur_util[r],
+            });
+        } else {
+            break;
+        }
+    }
+
+    let overloaded_after = cur_util.iter().filter(|&&u| u > target_util).count();
+    let total_acs_allocated: usize = acs_alloc.iter().sum();
+
+    let total_w: f64 = demand_weights.iter().sum::<f64>().max(1.0);
+    let base_w_wait: f64 = report
+        .hospital_rows
+        .iter()
+        .enumerate()
+        .map(|(i, h)| h.mean_red_burn_wait_min * demand_weights[i])
+        .sum::<f64>()
+        / total_w;
+    let post_w_wait: f64 = cur_wait
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| w * demand_weights[i])
+        .sum::<f64>()
+        / total_w;
+    let wait_ratio = if base_w_wait > 1e-6 {
+        (post_w_wait / base_w_wait).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let projected_wait = (report.mean_red_burn_ed_wait_min * wait_ratio).min(report.mean_red_burn_ed_wait_min);
+    let wait_saved_sys = (report.mean_red_burn_ed_wait_min - projected_wait).max(0.0);
+
+    // Golden-hour lift proportional to wait reduction relative to the 60-min trauma window
+    let gh_gap = (100.0 - report.golden_hour_treated_pct).max(0.0);
+    let gh_lift = gh_gap * (1.0 - (-wait_saved_sys / 32.0).exp()).clamp(0.0, 0.85);
+    let projected_gh = (report.golden_hour_treated_pct + gh_lift).clamp(0.0, 100.0);
+
+    let mort_reduction_frac = (1.0 - wait_ratio) * 0.68;
+    let projected_deaths =
+        (report.expected_preventable_surge_deaths * (1.0 - mort_reduction_frac)).max(0.0);
+    let lives_saved = (report.expected_preventable_surge_deaths - projected_deaths).max(0.0);
+
+    let acs_allocations: Vec<AcsBedAllocationRow> = report
+        .hospital_rows
+        .iter()
+        .enumerate()
+        .map(|(i, h)| AcsBedAllocationRow {
+            hospital_id: h.hospital_id,
+            name: h.name.clone(),
+            designation: h.designation,
+            baseline_functional_bays: h.mean_functional_ed_bays,
+            acs_beds_allocated: acs_alloc[i],
+            baseline_util_pct: h.peak_ed_utilization_pct,
+            post_util_pct: cur_util[i],
+            baseline_wait_min: h.mean_red_burn_wait_min,
+            post_wait_min: cur_wait[i],
+            wait_saved_min: (h.mean_red_burn_wait_min - cur_wait[i]).max(0.0),
+        })
+        .collect();
+
+    HospitalTransferAcsReport {
+        config: cfg.clone(),
+        total_hospitals: n,
+        overloaded_hospitals_before: overloaded_before,
+        overloaded_hospitals_after: overloaded_after,
+        total_patients_transferred: total_transferred,
+        total_acs_beds_allocated: total_acs_allocated,
+        baseline_mean_red_burn_wait_min: report.mean_red_burn_ed_wait_min,
+        projected_mean_red_burn_wait_min: projected_wait,
+        baseline_golden_hour_pct: report.golden_hour_treated_pct,
+        projected_golden_hour_pct: projected_gh,
+        baseline_preventable_deaths: report.expected_preventable_surge_deaths,
+        projected_preventable_deaths: projected_deaths,
+        estimated_lives_saved: lives_saved,
+        transfers,
+        acs_allocations,
+    }
+}
+
+#[cfg(test)]
+mod transfer_acs_tests {
+    use super::*;
+
+    fn synthetic_surge_report() -> HospitalSurgeMonteCarloReport {
+        HospitalSurgeMonteCarloReport {
+            config: HospitalSurgeConfig::default(),
+            total_ambulances: 14,
+            expected_total_casualties: 260.0,
+            expected_red_trauma: 48.0,
+            p90_red_trauma: 62,
+            expected_burn_critical: 16.0,
+            p90_burn_critical: 22,
+            expected_yellow_delayed: 96.0,
+            expected_green_walkin: 100.0,
+            mean_system_ed_functionality_pct: 68.0,
+            expected_diverted_ambulances: 24.0,
+            ambulance_diversion_rate_pct: 28.0,
+            expected_secondary_burn_transfers: 6.0,
+            mean_ambulance_transport_min: 14.5,
+            mean_red_burn_ed_wait_min: 44.0,
+            p90_red_burn_ed_wait_min: 68.0,
+            mean_red_burn_time_to_treatment_min: 58.5,
+            golden_hour_treated_pct: 61.0,
+            burn_matched_to_burn_center_pct: 72.0,
+            expected_preventable_surge_deaths: 7.4,
+            surge_timeline: Vec::new(),
+            hospital_rows: vec![
+                HospitalEdTelemetryRow {
+                    hospital_id: 0,
+                    name: "Metro Level-1 Trauma".to_string(),
+                    designation: HospitalTraumaDesignation::Level1TraumaAndBurnCenter,
+                    segment_id: 0,
+                    world_pos: Vec2 { x: 0.0, y: 0.0 },
+                    seismically_retrofitted: false,
+                    baseline_ed_bays: 30.0,
+                    mean_functional_ed_bays: 16.0,
+                    mean_functional_burn_beds: 8.0,
+                    mean_functionality_pct: 53.3,
+                    water_20psi_ok_pct: 70.0,
+                    expected_ambulance_arrivals: 52.0,
+                    expected_burn_arrivals: 10.0,
+                    expected_walkin_arrivals: 44.0,
+                    expected_diverted_out_ambulances: 14.0,
+                    peak_ed_utilization_pct: 165.0,
+                    mean_red_burn_wait_min: 58.0,
+                    mean_yellow_wait_min: 92.0,
+                    time_on_diversion_pct: 62.0,
+                },
+                HospitalEdTelemetryRow {
+                    hospital_id: 1,
+                    name: "Eastside Community Medical".to_string(),
+                    designation: HospitalTraumaDesignation::Level2CommunityTrauma,
+                    segment_id: 1,
+                    world_pos: Vec2 { x: 4200.0, y: 1200.0 },
+                    seismically_retrofitted: true,
+                    baseline_ed_bays: 24.0,
+                    mean_functional_ed_bays: 22.0,
+                    mean_functional_burn_beds: 0.0,
+                    mean_functionality_pct: 91.7,
+                    water_20psi_ok_pct: 96.0,
+                    expected_ambulance_arrivals: 14.0,
+                    expected_burn_arrivals: 1.0,
+                    expected_walkin_arrivals: 18.0,
+                    expected_diverted_out_ambulances: 0.0,
+                    peak_ed_utilization_pct: 58.0,
+                    mean_red_burn_wait_min: 9.0,
+                    mean_yellow_wait_min: 18.0,
+                    time_on_diversion_pct: 4.0,
+                },
+            ],
+            parcel_rows: Vec::new(),
+            solve_time_ms: 12.0,
+        }
+    }
+
+    #[test]
+    fn acs_and_interhospital_transfers_reduce_wait_and_respect_bounds() {
+        let rep = synthetic_surge_report();
+        let cfg = HospitalTransferAcsConfig {
+            acs_bed_budget: 25,
+            acs_module_size: 5,
+            transfer_ambulance_fleet: 6,
+            transfer_window_hours: 4.0,
+            target_max_util_pct: 95.0,
+        };
+        let plan = optimize_hospital_surge_transfers_and_acs(&rep, &cfg);
+        assert_eq!(plan.total_hospitals, 2);
+        assert!(plan.total_acs_beds_allocated <= cfg.acs_bed_budget);
+        assert!(plan.total_acs_beds_allocated > 0);
+        assert!(plan.projected_mean_red_burn_wait_min < plan.baseline_mean_red_burn_wait_min);
+        assert!(plan.projected_golden_hour_pct > plan.baseline_golden_hour_pct);
+        assert!(plan.estimated_lives_saved > 0.0);
+        for tr in &plan.transfers {
+            assert_ne!(tr.from_hospital_id, tr.to_hospital_id);
+            assert!(tr.patients_transferred > 0.0);
+            assert!(tr.receiving_post_util_pct <= cfg.target_max_util_pct + 1e-6);
+        }
+        let tr_csv = plan.to_transfer_csv_string();
+        assert!(tr_csv.starts_with(HOSPITAL_TRANSFER_CSV_HEADER));
+        let acs_csv = plan.to_acs_csv_string();
+        assert!(acs_csv.starts_with(HOSPITAL_ACS_CSV_HEADER));
+        assert_eq!(acs_csv.lines().count(), 3);
+    }
+
+    #[test]
+    fn zero_budget_and_zero_ambulances_is_identity_baseline() {
+        let rep = synthetic_surge_report();
+        let cfg = HospitalTransferAcsConfig {
+            acs_bed_budget: 0,
+            acs_module_size: 5,
+            transfer_ambulance_fleet: 0,
+            transfer_window_hours: 4.0,
+            target_max_util_pct: 95.0,
+        };
+        let plan = optimize_hospital_surge_transfers_and_acs(&rep, &cfg);
+        assert_eq!(plan.total_acs_beds_allocated, 0);
+        assert!(plan.transfers.is_empty());
+        assert!((plan.projected_mean_red_burn_wait_min - plan.baseline_mean_red_burn_wait_min).abs() < 1e-9);
+        assert!((plan.projected_golden_hour_pct - plan.baseline_golden_hour_pct).abs() < 1e-9);
     }
 }

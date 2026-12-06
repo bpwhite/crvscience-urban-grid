@@ -52,7 +52,8 @@ use ug_core::{
     TelecomBackupPowerStandard, TransitDispatchStrategy, TransitEvacuationConfig,
     WarningMobilizationConfig,
     EvacuationStagingStrategy, FfeConfig, FfeIgnitionModel, ShelterSitingAndRoutingPolicy,
-    HospitalSurgeConfig, MedevacAvionicsRegime, PipelineFragilityLaw, PlumePhysicsParams,
+    HospitalSurgeConfig, HospitalTransferAcsConfig, MedevacAvionicsRegime,
+    optimize_hospital_surge_transfers_and_acs, PipelineFragilityLaw, PlumePhysicsParams,
     ResilienceStressConfig, RoadNetwork, RotorcraftAirframeClass,
     SeismicRetrofitConfig, SeismicScenarioConfig, SimulationWorld, SitingObjectiveModel, UtilityGridsConfig,
 };
@@ -676,6 +677,21 @@ enum Commands {
         parcel_csv_out: Option<PathBuf>,
         #[arg(long)]
         json_out: Option<PathBuf>,
+        /// Optional ASPR/DMAT Alternate Care Site (ACS) surge-bed budget for greedy marginal-benefit allocation.
+        #[arg(long)]
+        acs_beds: Option<usize>,
+        /// Dedicated inter-hospital transfer ambulance fleet size during the surge window (default 8).
+        #[arg(long, default_value_t = 8)]
+        transfer_ambulances: usize,
+        /// Optional CSV export for optimized inter-hospital load-balancing transfer edges.
+        #[arg(long)]
+        transfer_csv_out: Option<PathBuf>,
+        /// Optional CSV export for per-hospital ACS/DMAT bed allocations.
+        #[arg(long)]
+        acs_csv_out: Option<PathBuf>,
+        /// Optional JSON export for the coupled ACS & inter-hospital transfer optimization plan.
+        #[arg(long)]
+        plan_json_out: Option<PathBuf>,
     },
     /// Simulate post-earthquake Rotary-Wing Medevac Helipads, Koschmieder Smoke/Weather Flight Envelopes & Secondary WRBDC Burn Transfers
     Medevac {
@@ -2366,6 +2382,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             hosp_csv_out,
             parcel_csv_out,
             json_out,
+            acs_beds,
+            transfer_ambulances,
+            transfer_csv_out,
+            acs_csv_out,
+            plan_json_out,
         } => {
             let mut world =
                 build_world(scenario, osm.as_ref(), None, load_snapshot.as_ref(), Some(0))?;
@@ -2456,6 +2477,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 fs::write(jout, serde_json::to_string_pretty(&rep)?)?;
+            }
+            if acs_beds.is_some()
+                || transfer_csv_out.is_some()
+                || acs_csv_out.is_some()
+                || plan_json_out.is_some()
+            {
+                let plan_cfg = HospitalTransferAcsConfig {
+                    acs_bed_budget: acs_beds.unwrap_or(40),
+                    transfer_ambulance_fleet: transfer_ambulances,
+                    transfer_window_hours: surge_hours.clamp(1.0, 24.0),
+                    ..HospitalTransferAcsConfig::default()
+                };
+                let plan = optimize_hospital_surge_transfers_and_acs(&rep, &plan_cfg);
+                println!(
+                    "  ACS & Transfer Plan: Allocated {}/{} DMAT beds | Transferred {:.1} pts ({} routes) | Overloaded {} -> {}",
+                    plan.total_acs_beds_allocated,
+                    plan_cfg.acs_bed_budget,
+                    plan.total_patients_transferred,
+                    plan.transfers.len(),
+                    plan.overloaded_hospitals_before,
+                    plan.overloaded_hospitals_after
+                );
+                println!(
+                    "  Projected Outcomes : Red/Burn Wait {:.1}m -> {:.1}m | Golden-Hour {:.1}% -> {:.1}% | Est. Lives Saved={:.2}",
+                    plan.baseline_mean_red_burn_wait_min,
+                    plan.projected_mean_red_burn_wait_min,
+                    plan.baseline_golden_hour_pct,
+                    plan.projected_golden_hour_pct,
+                    plan.estimated_lives_saved
+                );
+                if let Some(tpath) = transfer_csv_out {
+                    let bytes = plan.export_transfer_csv_path(&tpath)?;
+                    println!(
+                        "Exported inter-hospital transfer plan CSV ({bytes} bytes) -> {:?}",
+                        tpath
+                    );
+                }
+                if let Some(apath) = acs_csv_out {
+                    let bytes = plan.export_acs_csv_path(&apath)?;
+                    println!(
+                        "Exported ACS/DMAT surge-bed allocation CSV ({bytes} bytes) -> {:?}",
+                        apath
+                    );
+                }
+                if let Some(ppath) = plan_json_out {
+                    let bytes = plan.export_json_path(&ppath)?;
+                    println!(
+                        "Exported coupled ACS & transfer plan JSON ({bytes} bytes) -> {:?}",
+                        ppath
+                    );
+                }
             }
         }
         Commands::Medevac {

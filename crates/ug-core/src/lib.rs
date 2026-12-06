@@ -154,11 +154,15 @@ pub use aeromedical_medevac::{
     MEDEVAC_TRANSFER_ARC_CSV_HEADER,
 };
 pub use hospital_surge::{
-    hazus_parcel_casualty_rates, hospital_fault_tree_functionality, run_hospital_surge_monte_carlo,
-    synthesize_hospital_surge_roster, AmbulanceDiversionPolicy, CasualtyTriageAcuity,
-    HospitalEdTelemetryRow, HospitalSurgeConfig, HospitalSurgeMonteCarloReport, HospitalSurgeNode,
-    HospitalTraumaDesignation, ParcelCasualtyRoutingRow, SurgeEpochPoint,
+    hazus_parcel_casualty_rates, hospital_fault_tree_functionality,
+    optimize_hospital_surge_transfers_and_acs, run_hospital_surge_monte_carlo,
+    synthesize_hospital_surge_roster, AcsBedAllocationRow, AmbulanceDiversionPolicy,
+    CasualtyTriageAcuity, HospitalEdTelemetryRow, HospitalSurgeConfig,
+    HospitalSurgeMonteCarloReport, HospitalSurgeNode, HospitalTransferAcsConfig,
+    HospitalTransferAcsReport, HospitalTraumaDesignation, InterHospitalTransferEdge,
+    ParcelCasualtyRoutingRow, SurgeEpochPoint, HOSPITAL_ACS_CSV_HEADER,
     HOSPITAL_SURGE_FACILITY_CSV_HEADER, HOSPITAL_SURGE_PARCEL_CSV_HEADER,
+    HOSPITAL_TRANSFER_CSV_HEADER,
 };
 pub use gpu_pack::{
     build_heatmap_rgba, pack_agents_into, pack_road_quads_into, response_time_4min_colormap,

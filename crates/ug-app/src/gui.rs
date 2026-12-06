@@ -54,7 +54,8 @@ use ug_core::{
     EmergencySheltersReport, EvacuationContraflowConfig, EvacuationContraflowReport,
     EvacuationStagingStrategy, ShelterSitingAndRoutingPolicy, FfeConfig, FfeIgnitionModel,
     FfeMonteCarloReport, HelipadStructuralType, HospitalSurgeConfig,
-    HospitalSurgeMonteCarloReport, HospitalTraumaDesignation, HypercubeReport,
+    HospitalSurgeMonteCarloReport, HospitalTransferAcsConfig, HospitalTraumaDesignation,
+    HypercubeReport, optimize_hospital_surge_transfers_and_acs,
     MclpOptimizationReport, MclpSitingConfig, MedevacAvionicsRegime, RedistrictingConfig,
     RotorcraftAirframeClass, RedistrictingObjectiveMode, RedistrictingReport, MclpWeightingMode,
     SitingObjectiveModel, BridgeStructuralArchetype, BuriedPipeMaterialClass,
@@ -429,6 +430,8 @@ pub struct UrbanGridGuiApp {
     latest_surge_report: Option<HospitalSurgeMonteCarloReport>,
     surge_ab_summary: Option<String>,
     surge_hosp_csv_path: String,
+    surge_acs_beds_budget: usize,
+    surge_transfer_ambulances: usize,
     medevac_cfg: AeromedicalMedevacConfig,
     latest_medevac_report: Option<AeromedicalMedevacReport>,
     medevac_ab_summary: Option<String>,
@@ -627,6 +630,8 @@ impl UrbanGridGuiApp {
             latest_surge_report: None,
             surge_ab_summary: None,
             surge_hosp_csv_path: "exports/hospital_ed_surge_telemetry.csv".to_string(),
+            surge_acs_beds_budget: 40,
+            surge_transfer_ambulances: 8,
             medevac_cfg: AeromedicalMedevacConfig::default(),
             latest_medevac_report: None,
             medevac_ab_summary: None,
@@ -1076,7 +1081,7 @@ impl UrbanGridGuiApp {
                     Option<StressSubMode>,
                     HeatmapLayer,
                     ViewportTool,
-                ); 31] = [
+                ); 32] = [
                     (
                         "Traffic & Signals",
                         "Signal Control, Max-Pressure & EVP Green-Wave Preemption",
@@ -1171,6 +1176,14 @@ impl UrbanGridGuiApp {
                         DockTab::ResilienceStress,
                         Some(StressSubMode::SeismicMonteCarlo),
                         HeatmapLayer::EmergencyResponse4Min,
+                        ViewportTool::Inspect,
+                    ),
+                    (
+                        "Hospital ACS & Transfer Plan",
+                        "ASPR/DMAT Alternate Care Site Surge-Bed Allocation & Inter-Hospital Load-Balancing Transfers",
+                        DockTab::ResilienceStress,
+                        Some(StressSubMode::HospitalTraumaSurge),
+                        HeatmapLayer::HospitalTraumaSurge,
                         ViewportTool::Inspect,
                     ),
                     (
@@ -6939,6 +6952,82 @@ Sky = Fire-Res CBD",
                                             Err(e) => {
                                                 self.set_io_err(format!("CSV failed: {e}"));
                                             }
+                                        }
+                                    }
+                                });
+
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new(
+                                        "ASPR/DMAT ACS Surge-Bed & Inter-Hospital Transfer Optimizer",
+                                    )
+                                    .strong(),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("DMAT/ACS Beds:");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.surge_acs_beds_budget)
+                                            .range(0..=200)
+                                            .speed(5),
+                                    );
+                                    ui.label("Transfer Amb:");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.surge_transfer_ambulances)
+                                            .range(0..=40)
+                                            .speed(1),
+                                    );
+                                });
+                                let plan_cfg = HospitalTransferAcsConfig {
+                                    acs_bed_budget: self.surge_acs_beds_budget,
+                                    transfer_ambulance_fleet: self.surge_transfer_ambulances,
+                                    transfer_window_hours: srep.config.surge_window_hours.clamp(1.0, 24.0),
+                                    ..HospitalTransferAcsConfig::default()
+                                };
+                                let plan =
+                                    optimize_hospital_surge_transfers_and_acs(&srep, &plan_cfg);
+                                ui.monospace(format!(
+                                    "ACS Beds: {}/{} | Xfer: {:.1} pts ({} routes) | Overloaded: {} -> {}\nWait: {:.1}m -> {:.1}m | Golden-Hr: {:.1}% -> {:.1}% | Lives Saved: {:.2}",
+                                    plan.total_acs_beds_allocated,
+                                    plan_cfg.acs_bed_budget,
+                                    plan.total_patients_transferred,
+                                    plan.transfers.len(),
+                                    plan.overloaded_hospitals_before,
+                                    plan.overloaded_hospitals_after,
+                                    plan.baseline_mean_red_burn_wait_min,
+                                    plan.projected_mean_red_burn_wait_min,
+                                    plan.baseline_golden_hour_pct,
+                                    plan.projected_golden_hour_pct,
+                                    plan.estimated_lives_saved
+                                ));
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Export ACS CSV").clicked() {
+                                        let p = Path::new("exports/hospital_acs_allocation.csv");
+                                        match plan.export_acs_csv_path(p) {
+                                            Ok(bytes) => self.set_io_ok(format!(
+                                                "Exported ACS allocation CSV ({bytes} B) -> {}",
+                                                p.display()
+                                            )),
+                                            Err(e) => self.set_io_err(format!("ACS CSV failed: {e}")),
+                                        }
+                                    }
+                                    if ui.small_button("Export Xfer CSV").clicked() {
+                                        let p = Path::new("exports/hospital_transfer_plan.csv");
+                                        match plan.export_transfer_csv_path(p) {
+                                            Ok(bytes) => self.set_io_ok(format!(
+                                                "Exported inter-hospital transfer CSV ({bytes} B) -> {}",
+                                                p.display()
+                                            )),
+                                            Err(e) => self.set_io_err(format!("Transfer CSV failed: {e}")),
+                                        }
+                                    }
+                                    if ui.small_button("Export Plan JSON").clicked() {
+                                        let p = Path::new("exports/hospital_acs_transfer_plan.json");
+                                        match plan.export_json_path(p) {
+                                            Ok(bytes) => self.set_io_ok(format!(
+                                                "Exported ACS & transfer plan JSON ({bytes} B) -> {}",
+                                                p.display()
+                                            )),
+                                            Err(e) => self.set_io_err(format!("Plan JSON failed: {e}")),
                                         }
                                     }
                                 });
