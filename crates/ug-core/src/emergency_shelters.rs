@@ -58,6 +58,7 @@ use std::time::Instant;
 
 pub const SHELTER_FACILITY_CSV_HEADER: &str = "shelter_id,name,archetype,selected_open,gross_floor_sqft,nominal_cot_capacity,atc20_green_tag_pct,lifeline_habitable_pct,outdoor_pm25_ug_m3,indoor_pm25_ug_m3,clean_air_ok_pct,mean_effective_capacity,expected_assigned_evacuees,peak_occupancy_pct";
 pub const SHELTER_PARCEL_ASSIGN_CSV_HEADER: &str = "parcel_id,zone_code,displaced_evacuees,primary_shelter_id,mean_travel_min,indoor_pm25_at_assigned_ug_m3,sheltered_clean_air_pct,unmet_overflow_evacuees";
+pub const SHELTER_RETROFIT_CSV_HEADER: &str = "rank,shelter_id,name,archetype,intervention,capital_cost_m,hepa_units_used,generators_used,baseline_in_pm25_ug_m3,post_in_pm25_ug_m3,pm25_reduction_ug_m3,usable_cots_gained,avoided_resp_ed_visits,health_benefit_m,bcr_ratio,selected";
 
 const SQFT_PER_M2: f64 = 10.763_910_4;
 
@@ -1674,6 +1675,670 @@ pub fn run_emergency_shelters_monte_carlo(
         filtration_response_curve,
         shelter_rows,
         parcel_rows,
+        solve_time_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+/// Capital & operational clean-air / resilience upgrade intervention evaluated for each municipal shelter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShelterInterventionKind {
+    /// Deploy commercial 600-CFM (`1,020 m^3/h`) portable `HEPA` banks sized to shelter floor area (`ASHRAE 44`).
+    PortableHepaBank,
+    /// Upgrade central HVAC to `MERV-13` recirculation + vestibule airlock sealing (`~70%` smoke `PM2.5` cut).
+    Merv13HvacAndAirlock,
+    /// Deploy 72-hour diesel/battery microgrid + potable water bladders + seismic sanitation vaults.
+    BackupMicrogridAndWater,
+    /// ATC-20 Immediate-Occupancy (`IO`) seismic structural & nonstructural bracing for unretrofitted halls.
+    SeismicIoBracing,
+}
+
+impl ShelterInterventionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PortableHepaBank => "Portable HEPA (CADR) Bank",
+            Self::Merv13HvacAndAirlock => "MERV-13 HVAC + Vestibule Airlock",
+            Self::BackupMicrogridAndWater => "72h Backup Microgrid + Water/Sanitation",
+            Self::SeismicIoBracing => "ATC-20 Immediate-Occupancy Seismic Bracing",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::PortableHepaBank => "HEPA-Bank",
+            Self::Merv13HvacAndAirlock => "MERV13-Airlock",
+            Self::BackupMicrogridAndWater => "Microgrid-72h",
+            Self::SeismicIoBracing => "ATC20-Bracing",
+        }
+    }
+}
+
+/// Resource and capital-budget configuration for optimizing municipal clean-air shelter resilience upgrades.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ShelterRetrofitPlanConfig {
+    /// Total municipal hazard-mitigation capital budget (`$M`, default `3.5`).
+    pub capital_budget_m: f64,
+    /// Available pool of commercial 600-CFM (`1,020 m^3/h`) portable `HEPA` units (default `60`).
+    pub portable_hepa_units_pool: usize,
+    /// Available pool of 72-hour mobile/fixed backup generator & water/sanitation packages (default `3`).
+    pub mobile_generators_pool: usize,
+    /// Acute post-event shelter occupancy duration (`days`, default `3.0` for 72-hour smoke + quake stay).
+    pub residency_days: f64,
+}
+
+impl Default for ShelterRetrofitPlanConfig {
+    fn default() -> Self {
+        Self {
+            capital_budget_m: 3.5,
+            portable_hepa_units_pool: 60,
+            mobile_generators_pool: 3,
+            residency_days: 3.0,
+        }
+    }
+}
+
+/// Candidate or selected clean-air / resilience retrofit intervention for a specific municipal shelter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShelterInterventionRow {
+    pub rank: usize,
+    pub shelter_id: usize,
+    pub name: String,
+    pub archetype: ShelterFacilityArchetype,
+    pub intervention: ShelterInterventionKind,
+    pub capital_cost_m: f64,
+    pub hepa_units_used: usize,
+    pub generators_used: usize,
+    pub baseline_in_pm25_ug_m3: f64,
+    pub post_in_pm25_ug_m3: f64,
+    pub pm25_reduction_ug_m3: f64,
+    pub usable_cots_gained: f64,
+    /// Avoided acute smoke-attributable respiratory ED visits over `residency_days` (Reid et al. 2016 / Aguilera et al. 2021).
+    pub avoided_resp_ed_visits: f64,
+    /// Monetized FEMA-style Benefit-Cost Analysis public-health + avoided-overflow benefit (`$M`).
+    pub health_benefit_m: f64,
+    pub bcr_ratio: f64,
+    pub selected: bool,
+}
+
+/// Optimized municipal clean-air shelter retrofit portfolio & respiratory health impact audit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShelterResiliencePlanReport {
+    pub config: ShelterRetrofitPlanConfig,
+    pub budget_spent_m: f64,
+    pub hepa_units_deployed: usize,
+    pub generators_deployed: usize,
+    pub selected_interventions_count: usize,
+    pub baseline_mean_in_pm25_ug_m3: f64,
+    pub post_mean_in_pm25_ug_m3: f64,
+    pub baseline_clean_air_pct: f64,
+    pub post_clean_air_pct: f64,
+    pub baseline_usable_cots: f64,
+    pub post_usable_cots: f64,
+    pub baseline_unmet_evacuees: f64,
+    pub post_unmet_evacuees: f64,
+    pub total_avoided_resp_ed_visits: f64,
+    pub portfolio_benefit_m: f64,
+    pub portfolio_bcr: f64,
+    pub rows: Vec<ShelterInterventionRow>,
+    pub solve_time_ms: f64,
+}
+
+impl ShelterResiliencePlanReport {
+    pub fn to_csv_string(&self) -> String {
+        let mut out = String::with_capacity(self.rows.len() * 140 + 180);
+        out.push_str(SHELTER_RETROFIT_CSV_HEADER);
+        out.push('\n');
+        for r in &self.rows {
+            out.push_str(&format!(
+                "{},{},\"{}\",\"{}\",\"{}\",{:.3},{},{},{:.2},{:.2},{:.2},{:.1},{:.2},{:.3},{:.2},{}\n",
+                r.rank,
+                r.shelter_id,
+                r.name,
+                r.archetype.short_label(),
+                r.intervention.short_label(),
+                r.capital_cost_m,
+                r.hepa_units_used,
+                r.generators_used,
+                r.baseline_in_pm25_ug_m3,
+                r.post_in_pm25_ug_m3,
+                r.pm25_reduction_ug_m3,
+                r.usable_cots_gained,
+                r.avoided_resp_ed_visits,
+                r.health_benefit_m,
+                r.bcr_ratio,
+                r.selected
+            ));
+        }
+        out
+    }
+
+    pub fn export_csv_path(&self, path: &Path) -> io::Result<usize> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let csv = self.to_csv_string();
+        let bytes = csv.len();
+        fs::write(path, csv)?;
+        Ok(bytes)
+    }
+
+    pub fn export_json_path(&self, path: &Path) -> io::Result<usize> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let bytes = json.len();
+        fs::write(path, json)?;
+        Ok(bytes)
+    }
+}
+
+/// Evaluates expected indoor `PM2.5` across powered vs. blackout states using the exact ASHRAE 44 mass-balance kernel.
+fn expected_shelter_pm25_ug_m3(
+    outdoor_pm25: f64,
+    archetype: ShelterFacilityArchetype,
+    filtration: AirFiltrationStandard,
+    hepa_cadr_per_100m2: f64,
+    power_prob: f64,
+) -> f64 {
+    let p_pow = power_prob.clamp(0.0, 1.0);
+    let c_on = compute_indoor_shelter_pm25_ug_m3(
+        outdoor_pm25,
+        archetype,
+        filtration,
+        hepa_cadr_per_100m2,
+        true,
+    );
+    let c_off = compute_indoor_shelter_pm25_ug_m3(
+        outdoor_pm25,
+        archetype,
+        filtration,
+        hepa_cadr_per_100m2,
+        false,
+    );
+    p_pow * c_on + (1.0 - p_pow) * c_off
+}
+
+/// Estimates acute wildfire-smoke-attributable respiratory ED visits prevented over `residency_days`
+/// from reducing indoor `PM2.5` (`c_before -> c_after`) for `evacuees` shelter occupants, calibrated to
+/// WHO 2021 AQG (`5.0 ug/m^3` counterfactual) & Reid et al. (2016) / Aguilera et al. (2021)
+/// (`+3.3%` respiratory ED relative risk per `10 ug/m^3` `PM2.5`).
+#[inline]
+fn avoided_acute_resp_ed_visits(
+    evacuees: f64,
+    c_before_ug_m3: f64,
+    c_after_ug_m3: f64,
+    residency_days: f64,
+) -> f64 {
+    if evacuees <= 0.0 || c_before_ug_m3 <= c_after_ug_m3 {
+        return 0.0;
+    }
+    // Baseline acute respiratory ED incidence in disaster-displaced populations (elderly/asthma/pediatric mix):
+    // ~4.2 visits per 1,000 person-days (~0.0042 / person-day), scaled by wildfire-smoke CRF (3.3% per 10 ug/m^3).
+    let base_rate_per_person_day = 0.0042_f64;
+    let ex_before = (c_before_ug_m3 - 5.0).max(0.0);
+    let ex_after = (c_after_ug_m3 - 5.0).max(0.0);
+    let rr_before = (0.0033 * ex_before).exp();
+    let rr_after = (0.0033 * ex_after).exp();
+    let delta_excess_rr = (rr_before - rr_after).max(0.0);
+    evacuees * residency_days.max(1.0) * base_rate_per_person_day * delta_excess_rr
+}
+
+#[derive(Clone)]
+struct ShelterSimState {
+    filtration: AirFiltrationStandard,
+    hepa_cadr_per_100m2: f64,
+    power_prob: f64,
+    atc20_green_prob: f64,
+    habitable_prob: f64,
+    indoor_pm25: f64,
+    usable_cots: f64,
+    served_evacuees: f64,
+    applied_hepa: bool,
+    applied_merv13: bool,
+    applied_microgrid: bool,
+    applied_seismic: bool,
+}
+
+/// Optimizes a budget- and resource-constrained municipal Clean-Air Shelter Retrofit Portfolio
+/// (Portable HEPA banks, MERV-13 HVAC + Airlock, 72h Backup Microgrids, and ATC-20 Seismic Bracing)
+/// maximizing Benefit-Cost Ratio (`BCR`) across indoor `PM2.5` reduction, avoided respiratory ED visits,
+/// and gained post-earthquake usable cot capacity.
+pub fn optimize_shelter_clean_air_retrofit_plan(
+    report: &EmergencySheltersReport,
+    plan_cfg: &ShelterRetrofitPlanConfig,
+) -> ShelterResiliencePlanReport {
+    let t0 = Instant::now();
+    let budget_cap = plan_cfg.capital_budget_m.max(0.0);
+    let hepa_pool = plan_cfg.portable_hepa_units_pool;
+    let gen_pool = plan_cfg.mobile_generators_pool;
+    let days = plan_cfg.residency_days.clamp(1.0, 14.0);
+    let pm_limit = report.config.indoor_pm25_health_limit_ug_m3.max(10.0);
+    let total_disp = report.total_displaced_evacuees.max(0.0);
+
+    let mut states: Vec<ShelterSimState> = report
+        .shelter_rows
+        .iter()
+        .map(|sr| {
+            let p_green = (sr.atc20_green_tag_pct / 100.0).clamp(0.05, 1.0);
+            let p_hab = (sr.lifeline_habitable_pct / 100.0).clamp(0.05, 1.0);
+            let p_pow = if report.config.shelter_backup_power_water_sanitation {
+                0.96
+            } else {
+                (p_hab / p_green.max(0.1)).clamp(0.25, 0.92)
+            };
+            let base_cadr = if report.config.filtration_standard
+                == AirFiltrationStandard::CleanerAirMerv13PlusPortableHepa
+            {
+                report.config.portable_hepa_cadr_m3h_per_100m2
+            } else {
+                0.0
+            };
+            let served = sr.expected_assigned_evacuees.max(if sr.selected_open {
+                sr.mean_effective_capacity * 0.55
+            } else {
+                sr.nominal_cot_capacity as f64 * 0.25
+            });
+            ShelterSimState {
+                filtration: report.config.filtration_standard,
+                hepa_cadr_per_100m2: base_cadr,
+                power_prob: p_pow,
+                atc20_green_prob: p_green,
+                habitable_prob: p_hab,
+                indoor_pm25: sr.mean_indoor_pm25_ug_m3,
+                usable_cots: sr.mean_effective_capacity,
+                served_evacuees: served,
+                applied_hepa: report.config.filtration_standard
+                    == AirFiltrationStandard::CleanerAirMerv13PlusPortableHepa
+                    && report.config.portable_hepa_cadr_m3h_per_100m2 >= 650.0,
+                applied_merv13: report.config.filtration_standard
+                    != AirFiltrationStandard::BaselineMerv8Unsealed,
+                applied_microgrid: report.config.shelter_backup_power_water_sanitation,
+                applied_seismic: sr.seismically_retrofitted
+                    || sr.archetype == ShelterFacilityArchetype::OpenParkTentPavilion,
+            }
+        })
+        .collect();
+
+    let eval_intervention = |idx: usize,
+                             st: &ShelterSimState,
+                             kind: ShelterInterventionKind|
+     -> Option<(f64, usize, usize, f64, f64, f64, f64, f64)> {
+        let sr = report.shelter_rows.get(idx)?;
+        let area_m2 = (sr.gross_floor_sqft / SQFT_PER_M2).max(150.0);
+        let units_100m2 = (area_m2 / 100.0).max(1.0);
+        let c_out = sr.mean_outdoor_pm25_ug_m3.max(25.0);
+        let c_base = st.indoor_pm25;
+
+        let (cost_m, hepa_u, gen_u, next_filt, next_cadr, next_pow, _next_green, next_hab) =
+            match kind {
+                ShelterInterventionKind::PortableHepaBank => {
+                    if st.applied_hepa {
+                        return None;
+                    }
+                    // Each commercial 600-CFM (1,020 m^3/h) HEPA unit costs ~$1,800 ($0.0018M) incl. spare filters
+                    let target_cadr = (st.hepa_cadr_per_100m2 + 620.0).clamp(620.0, 1_450.0);
+                    let needed_units = ((units_100m2 * 0.65).ceil() as usize).clamp(4, 28);
+                    let cost = (0.045 + (needed_units as f64) * 0.0028).clamp(0.06, 0.25);
+                    (
+                        cost,
+                        needed_units,
+                        0usize,
+                        AirFiltrationStandard::CleanerAirMerv13PlusPortableHepa,
+                        target_cadr,
+                        st.power_prob,
+                        st.atc20_green_prob,
+                        st.habitable_prob,
+                    )
+                }
+                ShelterInterventionKind::Merv13HvacAndAirlock => {
+                    if st.applied_merv13
+                        || sr.archetype == ShelterFacilityArchetype::OpenParkTentPavilion
+                    {
+                        return None;
+                    }
+                    let cost = (0.28 + 0.011 * units_100m2).clamp(0.32, 0.72);
+                    (
+                        cost,
+                        0usize,
+                        0usize,
+                        AirFiltrationStandard::RecirculatingMerv13Hvac,
+                        st.hepa_cadr_per_100m2,
+                        st.power_prob,
+                        st.atc20_green_prob,
+                        st.habitable_prob,
+                    )
+                }
+                ShelterInterventionKind::BackupMicrogridAndWater => {
+                    if st.applied_microgrid {
+                        return None;
+                    }
+                    let cost = (0.48 + 0.012 * units_100m2).clamp(0.55, 0.98);
+                    let p_pow_new = st.power_prob.max(0.96);
+                    let p_hab_new = (st.atc20_green_prob * 0.96).max(st.habitable_prob);
+                    (
+                        cost,
+                        0usize,
+                        1usize,
+                        st.filtration,
+                        st.hepa_cadr_per_100m2,
+                        p_pow_new,
+                        st.atc20_green_prob,
+                        p_hab_new,
+                    )
+                }
+                ShelterInterventionKind::SeismicIoBracing => {
+                    if st.applied_seismic {
+                        return None;
+                    }
+                    let cost = (0.92 + 0.024 * units_100m2).clamp(1.05, 1.95);
+                    let p_green_new = (st.atc20_green_prob + 0.34).min(0.97);
+                    let ratio_lifeline = (st.habitable_prob / st.atc20_green_prob.max(0.1)).clamp(0.4, 1.0);
+                    let p_hab_new = (p_green_new * ratio_lifeline).max(st.habitable_prob);
+                    (
+                        cost,
+                        0usize,
+                        0usize,
+                        st.filtration,
+                        st.hepa_cadr_per_100m2,
+                        st.power_prob,
+                        p_green_new,
+                        p_hab_new,
+                    )
+                }
+            };
+
+        let c_post_model = expected_shelter_pm25_ug_m3(
+            c_out,
+            sr.archetype,
+            next_filt,
+            next_cadr,
+            next_pow,
+        );
+        // Anchor model delta to observed Monte Carlo baseline indoor PM2.5 so gains remain monotonic & calibrated
+        let c_base_model = expected_shelter_pm25_ug_m3(
+            c_out,
+            sr.archetype,
+            st.filtration,
+            st.hepa_cadr_per_100m2,
+            st.power_prob,
+        );
+        let pm_ratio = (c_post_model / c_base_model.max(1.0)).clamp(0.12, 1.0);
+        let c_post = (c_base * pm_ratio).min(c_base).max(1.5);
+        let pm_red = (c_base - c_post).max(0.0);
+
+        let post_usable = (sr.nominal_cot_capacity as f64 * next_hab).max(st.usable_cots);
+        let cots_gained = (post_usable - st.usable_cots).max(0.0);
+
+        let exposed_pax = st.served_evacuees.max(post_usable * 0.50);
+        let avoided_ed = avoided_acute_resp_ed_visits(exposed_pax, c_base, c_post, days);
+
+        // FEMA BCA valuation ($M):
+        // - Acute respiratory ED visit + lost productivity / asthma exacerbation = $0.0052M ($5,200) per avoided visit
+        // - Sub-clinical smoke health morbidity avoidance = $42 / (person * 50 ug/m^3 cut * 3 days)
+        // - Usable post-quake congregate shelter cot availability = $0.0016M ($1,600) per seismic-resilient cot-capacity unit
+        let ed_val_m = avoided_ed * 0.0052;
+        let air_val_m = exposed_pax * (pm_red / 50.0) * (days / 3.0) * 0.000_042;
+        let cot_val_m = cots_gained * 0.0016 * (days / 3.0).max(1.0);
+        let health_benefit_m = ed_val_m + air_val_m + cot_val_m;
+        let bcr = health_benefit_m / cost_m.max(0.01);
+
+        Some((
+            cost_m,
+            hepa_u,
+            gen_u,
+            c_post,
+            pm_red,
+            cots_gained,
+            avoided_ed,
+            bcr,
+        ))
+    };
+
+    let all_kinds = [
+        ShelterInterventionKind::PortableHepaBank,
+        ShelterInterventionKind::Merv13HvacAndAirlock,
+        ShelterInterventionKind::BackupMicrogridAndWater,
+        ShelterInterventionKind::SeismicIoBracing,
+    ];
+
+    let mut budget_spent_m = 0.0_f64;
+    let mut hepa_deployed = 0usize;
+    let mut gens_deployed = 0usize;
+    let mut selected_rows: Vec<ShelterInterventionRow> = Vec::new();
+    let mut total_avoided_ed = 0.0_f64;
+    let mut total_benefit_m = 0.0_f64;
+
+    // Greedy marginal-BCR portfolio selection with exact physical state updates after each selected intervention
+    loop {
+        let mut best_pick: Option<(usize, ShelterInterventionKind, f64, usize, usize, f64, f64, f64, f64, f64)> =
+            None;
+        for idx in 0..states.len() {
+            for &kind in &all_kinds {
+                if let Some((cost_m, hepa_u, gen_u, c_post, pm_red, cots_gained, avoided_ed, bcr)) =
+                    eval_intervention(idx, &states[idx], kind)
+                {
+                    if budget_spent_m + cost_m > budget_cap + 1e-9
+                        || hepa_deployed + hepa_u > hepa_pool
+                        || gens_deployed + gen_u > gen_pool
+                    {
+                        continue;
+                    }
+                    if pm_red < 0.25 && cots_gained < 2.0 {
+                        continue;
+                    }
+                    let better = match best_pick {
+                        None => true,
+                        Some((_, _, _, _, _, _, _, _, _, best_bcr)) => bcr > best_bcr + 1e-9,
+                    };
+                    if better {
+                        best_pick = Some((
+                            idx,
+                            kind,
+                            cost_m,
+                            hepa_u,
+                            gen_u,
+                            c_post,
+                            pm_red,
+                            cots_gained,
+                            avoided_ed,
+                            bcr,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let Some((idx, kind, cost_m, hepa_u, gen_u, c_post, pm_red, cots_gained, avoided_ed, bcr)) =
+            best_pick
+        else {
+            break;
+        };
+
+        let sr = &report.shelter_rows[idx];
+        let base_pm = states[idx].indoor_pm25;
+        let benefit_m = bcr * cost_m;
+        budget_spent_m += cost_m;
+        hepa_deployed += hepa_u;
+        gens_deployed += gen_u;
+        total_avoided_ed += avoided_ed;
+        total_benefit_m += benefit_m;
+
+        // Apply state transition
+        let st = &mut states[idx];
+        st.indoor_pm25 = c_post;
+        st.usable_cots += cots_gained;
+        match kind {
+            ShelterInterventionKind::PortableHepaBank => {
+                st.filtration = AirFiltrationStandard::CleanerAirMerv13PlusPortableHepa;
+                st.hepa_cadr_per_100m2 = (st.hepa_cadr_per_100m2 + 620.0).clamp(620.0, 1_450.0);
+                st.applied_hepa = true;
+            }
+            ShelterInterventionKind::Merv13HvacAndAirlock => {
+                st.filtration = AirFiltrationStandard::RecirculatingMerv13Hvac;
+                st.applied_merv13 = true;
+            }
+            ShelterInterventionKind::BackupMicrogridAndWater => {
+                st.power_prob = st.power_prob.max(0.96);
+                st.habitable_prob = (st.atc20_green_prob * 0.96).max(st.habitable_prob);
+                st.applied_microgrid = true;
+            }
+            ShelterInterventionKind::SeismicIoBracing => {
+                st.atc20_green_prob = (st.atc20_green_prob + 0.34).min(0.97);
+                let ratio_l = (st.habitable_prob / (st.atc20_green_prob - 0.34).max(0.1)).clamp(0.4, 1.0);
+                st.habitable_prob = (st.atc20_green_prob * ratio_l).max(st.habitable_prob);
+                st.applied_seismic = true;
+            }
+        }
+
+        selected_rows.push(ShelterInterventionRow {
+            rank: selected_rows.len() + 1,
+            shelter_id: sr.shelter_id,
+            name: sr.name.clone(),
+            archetype: sr.archetype,
+            intervention: kind,
+            capital_cost_m: cost_m,
+            hepa_units_used: hepa_u,
+            generators_used: gen_u,
+            baseline_in_pm25_ug_m3: base_pm,
+            post_in_pm25_ug_m3: c_post,
+            pm25_reduction_ug_m3: pm_red,
+            usable_cots_gained: cots_gained,
+            avoided_resp_ed_visits: avoided_ed,
+            health_benefit_m: benefit_m,
+            bcr_ratio: bcr,
+            selected: true,
+        });
+    }
+
+    // Append unselected remaining candidates ranked by BCR so planners see the next marginal backlog items
+    let mut unselected: Vec<ShelterInterventionRow> = Vec::new();
+    for idx in 0..states.len() {
+        let sr = &report.shelter_rows[idx];
+        for &kind in &all_kinds {
+            if let Some((cost_m, hepa_u, gen_u, c_post, pm_red, cots_gained, avoided_ed, bcr)) =
+                eval_intervention(idx, &states[idx], kind)
+            {
+                if pm_red < 0.1 && cots_gained < 1.0 {
+                    continue;
+                }
+                unselected.push(ShelterInterventionRow {
+                    rank: 0,
+                    shelter_id: sr.shelter_id,
+                    name: sr.name.clone(),
+                    archetype: sr.archetype,
+                    intervention: kind,
+                    capital_cost_m: cost_m,
+                    hepa_units_used: hepa_u,
+                    generators_used: gen_u,
+                    baseline_in_pm25_ug_m3: states[idx].indoor_pm25,
+                    post_in_pm25_ug_m3: c_post,
+                    pm25_reduction_ug_m3: pm_red,
+                    usable_cots_gained: cots_gained,
+                    avoided_resp_ed_visits: avoided_ed,
+                    health_benefit_m: bcr * cost_m,
+                    bcr_ratio: bcr,
+                    selected: false,
+                });
+            }
+        }
+    }
+    unselected.sort_by(|a, b| {
+        b.bcr_ratio
+            .partial_cmp(&a.bcr_ratio)
+            .unwrap_or(Ordering::Equal)
+    });
+    let selected_count = selected_rows.len();
+    for (k, mut row) in unselected.into_iter().enumerate() {
+        row.rank = selected_count + k + 1;
+        selected_rows.push(row);
+    }
+
+    // Aggregate post-portfolio metrics weighted across shelters
+    let baseline_usable: f64 = report
+        .shelter_rows
+        .iter()
+        .map(|s| s.mean_effective_capacity)
+        .sum();
+    let post_usable: f64 = states.iter().map(|s| s.usable_cots).sum();
+    let total_cots_gained = (post_usable - baseline_usable).max(0.0);
+
+    let mut base_pm_w_sum = 0.0_f64;
+    let mut post_pm_w_sum = 0.0_f64;
+    let mut w_tot = 0.0_f64;
+    let mut clean_w_before = 0.0_f64;
+    let mut clean_w_after = 0.0_f64;
+    for (idx, st) in states.iter().enumerate() {
+        let sr = &report.shelter_rows[idx];
+        let w = sr.expected_assigned_evacuees.max(if sr.selected_open { 1.0 } else { 0.0 });
+        if w > 0.0 {
+            base_pm_w_sum += sr.mean_indoor_pm25_ug_m3 * w;
+            post_pm_w_sum += st.indoor_pm25 * w;
+            w_tot += w;
+            let base_ok = (sr.clean_air_ok_pct / 100.0).clamp(0.0, 1.0);
+            let post_ok = if st.indoor_pm25 <= pm_limit {
+                (base_ok + (1.0 - base_ok) * 0.85).clamp(base_ok, 1.0)
+            } else {
+                let improv = ((sr.mean_indoor_pm25_ug_m3 - st.indoor_pm25)
+                    / (sr.mean_indoor_pm25_ug_m3 - pm_limit).max(1.0))
+                .clamp(0.0, 1.0);
+                (base_ok + (1.0 - base_ok) * 0.65 * improv).clamp(base_ok, 1.0)
+            };
+            clean_w_before += base_ok * w;
+            clean_w_after += post_ok * w;
+        }
+    }
+
+    let post_mean_pm = if w_tot > 1e-6 && base_pm_w_sum > 1e-6 {
+        let scale = (post_pm_w_sum / base_pm_w_sum).clamp(0.10, 1.0);
+        (report.mean_assigned_indoor_pm25_ug_m3 * scale).min(report.mean_assigned_indoor_pm25_ug_m3)
+    } else {
+        report.mean_assigned_indoor_pm25_ug_m3
+    };
+
+    let post_unmet = (report.expected_overcrowded_or_unmet_evacuees - total_cots_gained * 0.85)
+        .max(0.0);
+    let cap_clean_lift = if total_disp > 1e-6 {
+        ((report.expected_overcrowded_or_unmet_evacuees - post_unmet).max(0.0) / total_disp) * 100.0
+    } else {
+        0.0
+    };
+    let air_clean_lift = if w_tot > 1e-6 {
+        ((clean_w_after - clean_w_before) / w_tot).max(0.0) * 100.0
+    } else {
+        0.0
+    };
+    let base_clean_clamped = report.sheltered_clean_air_pct.clamp(0.0, 100.0);
+    let post_clean_pct = (base_clean_clamped + air_clean_lift + cap_clean_lift)
+        .clamp(base_clean_clamped, 100.0);
+    let portfolio_bcr = if budget_spent_m > 1e-6 {
+        total_benefit_m / budget_spent_m
+    } else {
+        0.0
+    };
+
+    ShelterResiliencePlanReport {
+        config: *plan_cfg,
+        budget_spent_m,
+        hepa_units_deployed: hepa_deployed,
+        generators_deployed: gens_deployed,
+        selected_interventions_count: selected_count,
+        baseline_mean_in_pm25_ug_m3: report.mean_assigned_indoor_pm25_ug_m3,
+        post_mean_in_pm25_ug_m3: post_mean_pm,
+        baseline_clean_air_pct: report.sheltered_clean_air_pct,
+        post_clean_air_pct: post_clean_pct,
+        baseline_usable_cots: baseline_usable,
+        post_usable_cots: post_usable,
+        baseline_unmet_evacuees: report.expected_overcrowded_or_unmet_evacuees,
+        post_unmet_evacuees: post_unmet,
+        total_avoided_resp_ed_visits: total_avoided_ed,
+        portfolio_benefit_m: total_benefit_m,
+        portfolio_bcr,
+        rows: selected_rows,
         solve_time_ms: t0.elapsed().as_secs_f64() * 1000.0,
     }
 }

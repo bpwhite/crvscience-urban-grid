@@ -80,10 +80,12 @@ pub use emergency::{
 };
 pub use emergency_shelters::{
     compute_indoor_shelter_pm25_ug_m3, enumerate_candidate_shelters,
-    run_emergency_shelters_monte_carlo, AirFiltrationStandard, CandidateShelterNode,
-    EmergencySheltersConfig, EmergencySheltersReport, ParcelShelterAssignmentRow,
-    ShelterFacilityArchetype, ShelterFiltrationCurvePoint, ShelterHabitabilityRow,
-    ShelterSitingAndRoutingPolicy, SHELTER_FACILITY_CSV_HEADER, SHELTER_PARCEL_ASSIGN_CSV_HEADER,
+    optimize_shelter_clean_air_retrofit_plan, run_emergency_shelters_monte_carlo,
+    AirFiltrationStandard, CandidateShelterNode, EmergencySheltersConfig, EmergencySheltersReport,
+    ParcelShelterAssignmentRow, ShelterFacilityArchetype, ShelterFiltrationCurvePoint,
+    ShelterHabitabilityRow, ShelterInterventionKind, ShelterInterventionRow,
+    ShelterResiliencePlanReport, ShelterRetrofitPlanConfig, ShelterSitingAndRoutingPolicy,
+    SHELTER_FACILITY_CSV_HEADER, SHELTER_PARCEL_ASSIGN_CSV_HEADER, SHELTER_RETROFIT_CSV_HEADER,
 };
 pub use environment::{evaluate_environment_and_isochrones, EnvironmentalSnapshot};
 pub use evacuation_contraflow::{
@@ -4098,5 +4100,98 @@ Axis-SummitLookout,ALERTWest,PTZ,40.018,-105.031,230,95,40,true
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_clean_air_shelter_retrofit_portfolio_optimizer_bcr_and_budget_monotonicity() {
+        let xml = builtin_riverfront_bridges_osm();
+        let net = RoadNetwork::compile(&parse_osm_xml_str(&xml).expect("valid OSM"));
+        let mut world = SimulationWorld::new(net);
+        let sited = world.solve_mclp_station_siting(&MclpSitingConfig {
+            objective_model: SitingObjectiveModel::DaskinMexclp1983,
+            apparatus_busy_prob: 0.35,
+            target_coverage_pct: 95.0,
+            max_stations_budget: 4,
+            ..MclpSitingConfig::default()
+        });
+        world.apply_mclp_siting_solution(&sited);
+
+        // Stress baseline: MERV-8 unsealed HVAC without backup power under Mw 7.6 quake + smoke
+        let mut scfg = EmergencySheltersConfig::default();
+        scfg.filtration_standard = AirFiltrationStandard::BaselineMerv8Unsealed;
+        scfg.shelter_backup_power_water_sanitation = false;
+        scfg.shelter_seismic_retrofit_pct = 25.0;
+        scfg.evac.medevac.surge.ffe.seismic.moment_magnitude_mw = 7.6;
+        scfg.evac.medevac.surge.ffe.seismic.monte_carlo_trials = 40;
+        let rep = world.run_emergency_shelters_mc(&scfg);
+
+        let small_cfg = ShelterRetrofitPlanConfig {
+            capital_budget_m: 0.5,
+            portable_hepa_units_pool: 30,
+            mobile_generators_pool: 1,
+            residency_days: 3.0,
+        };
+        let full_cfg = ShelterRetrofitPlanConfig {
+            capital_budget_m: 4.5,
+            portable_hepa_units_pool: 80,
+            mobile_generators_pool: 4,
+            residency_days: 3.0,
+        };
+
+        let small_plan = optimize_shelter_clean_air_retrofit_plan(&rep, &small_cfg);
+        let full_plan = optimize_shelter_clean_air_retrofit_plan(&rep, &full_cfg);
+
+        assert!(small_plan.budget_spent_m <= small_cfg.capital_budget_m + 1e-6);
+        assert!(small_plan.hepa_units_deployed <= small_cfg.portable_hepa_units_pool);
+        assert!(small_plan.generators_deployed <= small_cfg.mobile_generators_pool);
+
+        assert!(full_plan.budget_spent_m <= full_cfg.capital_budget_m + 1e-6);
+        assert!(full_plan.hepa_units_deployed <= full_cfg.portable_hepa_units_pool);
+        assert!(full_plan.generators_deployed <= full_cfg.mobile_generators_pool);
+        assert!(full_plan.selected_interventions_count >= small_plan.selected_interventions_count);
+        assert!(
+            full_plan.post_mean_in_pm25_ug_m3 <= small_plan.post_mean_in_pm25_ug_m3 + 1e-6,
+            "Larger retrofit budget must achieve lower or equal indoor PM2.5"
+        );
+        assert!(
+            full_plan.post_mean_in_pm25_ug_m3 < full_plan.baseline_mean_in_pm25_ug_m3,
+            "Retrofit portfolio must strictly lower mean indoor PM2.5"
+        );
+        assert!(full_plan.post_clean_air_pct >= full_plan.baseline_clean_air_pct);
+        assert!(full_plan.post_usable_cots >= full_plan.baseline_usable_cots);
+        assert!(full_plan.total_avoided_resp_ed_visits > 0.0);
+        assert!(full_plan.portfolio_bcr > 0.0);
+    }
+
+    #[test]
+    fn test_clean_air_shelter_retrofit_plan_csv_and_json_roundtrip() {
+        let xml = builtin_riverfront_bridges_osm();
+        let net = RoadNetwork::compile(&parse_osm_xml_str(&xml).expect("valid OSM"));
+        let mut world = SimulationWorld::new(net);
+        let mut scfg = EmergencySheltersConfig::default();
+        scfg.filtration_standard = AirFiltrationStandard::BaselineMerv8Unsealed;
+        scfg.evac.medevac.surge.ffe.seismic.monte_carlo_trials = 20;
+        let rep = world.run_emergency_shelters_mc(&scfg);
+
+        let plan = optimize_shelter_clean_air_retrofit_plan(
+            &rep,
+            &ShelterRetrofitPlanConfig::default(),
+        );
+        let csv = plan.to_csv_string();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], SHELTER_RETROFIT_CSV_HEADER);
+        assert_eq!(lines.len(), plan.rows.len() + 1);
+        for row_line in &lines[1..] {
+            assert_eq!(row_line.split(',').count(), 16);
+        }
+
+        let json = serde_json::to_string_pretty(&plan).expect("retrofit plan serializes");
+        let parsed: ShelterResiliencePlanReport =
+            serde_json::from_str(&json).expect("retrofit plan round-trips");
+        assert_eq!(parsed.rows.len(), plan.rows.len());
+        assert_eq!(
+            parsed.selected_interventions_count,
+            plan.selected_interventions_count
+        );
     }
 }

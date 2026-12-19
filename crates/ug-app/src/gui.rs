@@ -56,6 +56,7 @@ use ug_core::{
     FfeMonteCarloReport, HelipadStructuralType, HospitalSurgeConfig,
     HospitalSurgeMonteCarloReport, HospitalTransferAcsConfig, HospitalTraumaDesignation,
     HypercubeReport, optimize_hospital_surge_transfers_and_acs,
+    optimize_shelter_clean_air_retrofit_plan, ShelterRetrofitPlanConfig,
     MclpOptimizationReport, MclpSitingConfig, MedevacAvionicsRegime, RedistrictingConfig,
     RotorcraftAirframeClass, RedistrictingObjectiveMode, RedistrictingReport, MclpWeightingMode,
     SitingObjectiveModel, BridgeStructuralArchetype, BuriedPipeMaterialClass,
@@ -444,6 +445,9 @@ pub struct UrbanGridGuiApp {
     latest_shelters_report: Option<EmergencySheltersReport>,
     shelters_ab_summary: Option<String>,
     shelters_csv_path: String,
+    shelter_retrofit_budget_m: f64,
+    shelter_hepa_pool: usize,
+    shelter_gen_pool: usize,
     resupply_cfg: CommodityResupplyConfig,
     latest_resupply_report: Option<CommodityResupplyReport>,
     resupply_ab_summary: Option<String>,
@@ -644,6 +648,9 @@ impl UrbanGridGuiApp {
             latest_shelters_report: None,
             shelters_ab_summary: None,
             shelters_csv_path: "exports/emergency_shelters_hepa.csv".to_string(),
+            shelter_retrofit_budget_m: 3.5,
+            shelter_hepa_pool: 60,
+            shelter_gen_pool: 3,
             resupply_cfg: CommodityResupplyConfig::default(),
             latest_resupply_report: None,
             resupply_ab_summary: None,
@@ -1081,7 +1088,7 @@ impl UrbanGridGuiApp {
                     Option<StressSubMode>,
                     HeatmapLayer,
                     ViewportTool,
-                ); 32] = [
+                ); 33] = [
                     (
                         "Traffic & Signals",
                         "Signal Control, Max-Pressure & EVP Green-Wave Preemption",
@@ -1229,6 +1236,14 @@ impl UrbanGridGuiApp {
                     (
                         "Clean-Air Shelters",
                         "ATC-20 Seismic Habitability, MERV-13 + HEPA Filtration & Routing",
+                        DockTab::ResilienceStress,
+                        Some(StressSubMode::EmergencyShelters),
+                        HeatmapLayer::EmergencyShelters,
+                        ViewportTool::Inspect,
+                    ),
+                    (
+                        "Clean-Air Shelter Retrofit BCR",
+                        "Budgeted HEPA Bank, MERV-13 Airlock, 72h Microgrid & ATC-20 Seismic BCR Optimizer",
                         DockTab::ResilienceStress,
                         Some(StressSubMode::EmergencyShelters),
                         HeatmapLayer::EmergencyShelters,
@@ -7830,6 +7845,101 @@ Sky = Fire-Res CBD",
                                             }
                                             Err(e) => {
                                                 self.set_io_err(format!("CSV failed: {e}"));
+                                            }
+                                        }
+                                    }
+                                });
+
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Clean-Air Shelter Retrofit BCR Portfolio Optimizer",
+                                    )
+                                    .strong(),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Budget ($M):");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.shelter_retrofit_budget_m)
+                                            .range(0.0..=15.0)
+                                            .speed(0.25)
+                                            .fixed_decimals(2),
+                                    );
+                                    ui.label("HEPA Units:");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.shelter_hepa_pool)
+                                            .range(0..=200)
+                                            .speed(4),
+                                    );
+                                    ui.label("72h Gens:");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.shelter_gen_pool)
+                                            .range(0..=8)
+                                            .speed(1),
+                                    );
+                                });
+                                let rcfg = ShelterRetrofitPlanConfig {
+                                    capital_budget_m: self.shelter_retrofit_budget_m,
+                                    portable_hepa_units_pool: self.shelter_hepa_pool,
+                                    mobile_generators_pool: self.shelter_gen_pool,
+                                    ..ShelterRetrofitPlanConfig::default()
+                                };
+                                let rplan = optimize_shelter_clean_air_retrofit_plan(&sh_rep, &rcfg);
+                                ui.monospace(format!(
+                                    "Spent  : ${:.2}M/${:.2}M | {} upgrades | HEPA {}/{} | Gens {}/{}\nInPM2.5: {:.1} -> {:.1} ug/m3 | CleanAir: {:.1}% -> {:.1}%\nCots   : {:.0} -> {:.0} | Unmet: {:.1} -> {:.1} | ED -{:.2} | BCR {:.2}x",
+                                    rplan.budget_spent_m,
+                                    rcfg.capital_budget_m,
+                                    rplan.selected_interventions_count,
+                                    rplan.hepa_units_deployed,
+                                    rcfg.portable_hepa_units_pool,
+                                    rplan.generators_deployed,
+                                    rcfg.mobile_generators_pool,
+                                    rplan.baseline_mean_in_pm25_ug_m3,
+                                    rplan.post_mean_in_pm25_ug_m3,
+                                    rplan.baseline_clean_air_pct,
+                                    rplan.post_clean_air_pct,
+                                    rplan.baseline_usable_cots,
+                                    rplan.post_usable_cots,
+                                    rplan.baseline_unmet_evacuees,
+                                    rplan.post_unmet_evacuees,
+                                    rplan.total_avoided_resp_ed_visits,
+                                    rplan.portfolio_bcr
+                                ));
+                                for r in rplan.rows.iter().filter(|r| r.selected).take(5) {
+                                    ui.small(format!(
+                                        "  #{} {} [{}] ${:.2}M | InPM {:.1}->{:.1} | +{:.0} cots | BCR {:.2}x",
+                                        r.rank,
+                                        r.name,
+                                        r.intervention.short_label(),
+                                        r.capital_cost_m,
+                                        r.baseline_in_pm25_ug_m3,
+                                        r.post_in_pm25_ug_m3,
+                                        r.usable_cots_gained,
+                                        r.bcr_ratio
+                                    ));
+                                }
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Export Retrofit CSV").clicked() {
+                                        let p = Path::new("exports/shelter_clean_air_retrofit_bcr.csv");
+                                        match rplan.export_csv_path(p) {
+                                            Ok(bytes) => self.set_io_ok(format!(
+                                                "Exported shelter retrofit BCR CSV ({bytes} B) -> {}",
+                                                p.display()
+                                            )),
+                                            Err(e) => {
+                                                self.set_io_err(format!("Retrofit CSV failed: {e}"))
+                                            }
+                                        }
+                                    }
+                                    if ui.small_button("Export Retrofit JSON").clicked() {
+                                        let p = Path::new("exports/shelter_clean_air_retrofit_bcr.json");
+                                        match rplan.export_json_path(p) {
+                                            Ok(bytes) => self.set_io_ok(format!(
+                                                "Exported shelter retrofit BCR JSON ({bytes} B) -> {}",
+                                                p.display()
+                                            )),
+                                            Err(e) => {
+                                                self.set_io_err(format!("Retrofit JSON failed: {e}"))
                                             }
                                         }
                                     }

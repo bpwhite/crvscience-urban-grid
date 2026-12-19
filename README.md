@@ -28,6 +28,9 @@
 # Run full workspace unit & headless validation suite
 cargo test --workspace --release
 
+# Run post-earthquake emergency shelters MC with Clean-Air Shelter Retrofit BCR Portfolio Optimizer (HEPA, MERV-13, 72h microgrids, ATC-20)
+cargo run --release -- shelters --scenario riverfront-bridges --filtration merv8 --mw 7.6 --retrofit-budget-m 3.5 --hepa-units 60 --mobile-generators 3 --retrofit-csv-out exports/shelter_clean_air_retrofit_bcr.csv --retrofit-json-out exports/shelter_clean_air_retrofit_bcr.json
+
 # Run post-earthquake hospital ED surge Monte Carlo with ASPR/DMAT ACS surge-bed allocation & inter-hospital transfer optimization
 cargo run --release -- surge --scenario riverfront-bridges --mw 7.6 --acs-beds 40 --transfer-ambulances 8 --acs-csv-out exports/hospital_acs_allocation.csv --transfer-csv-out exports/hospital_transfer_plan.csv --plan-json-out exports/hospital_acs_transfer_plan.json
 
@@ -57,7 +60,8 @@ Core CLI subcommands: `gui`, `tui`, `simulate`, `compare`, `batch`, `resilience-
 
 ## Scientific Accuracy & Validation Metrics
 
-- **Workspace Verification**: `cargo test --workspace --release` (`73 passed; 0 failed`: `58` `ug-core` unit tests, `3` `headless_validation` benchmarks, `12` `ug-app` unit/GUI tests; `#![forbid(unsafe_code)]` core with `0` non-test `.unwrap()` calls).
+- **Workspace Verification**: `cargo test --workspace --release` (`75 passed; 0 failed`: `60` `ug-core` unit tests, `3` `headless_validation` benchmarks, `12` `ug-app` unit/GUI tests; `#![forbid(unsafe_code)]` core with `0` non-test `.unwrap()` calls).
+- **Clean-Air Shelter Retrofit BCR Portfolio Optimizer (`emergency_shelters.rs`, `Clean-Air Shelters` & `Ctrl+K`)**: `optimize_shelter_clean_air_retrofit_plan` solves a budget-, HEPA-unit-, and generator-constrained Benefit-Cost Ratio (`BCR`) portfolio across Portable `HEPA` banks, `MERV-13` HVAC + airlock retrofits, 72-hour backup microgrids, and `ATC-20` seismic bracing to project `ASHRAE 44` indoor `PM2.5` cuts, clean-air compliance lift, gained usable cots, and WHO 2021 / Reid-Aguilera avoided acute smoke-attributable respiratory ED visits, wired to `shelters --retrofit-budget-m --hepa-units --mobile-generators --retrofit-csv-out --retrofit-json-out`, the GUI **Clean-Air Shelters** panel, and `Ctrl+K`.
 - **ASPR/DMAT ACS Surge-Bed & Inter-Hospital Transfer Optimizer (`hospital_surge.rs`, `ED Surge` & `Ctrl+K`)**: `optimize_hospital_surge_transfers_and_acs` couples greedy marginal-benefit `DMAT`/`ACS` tent-bed allocation with spatial-network inter-hospital load-balancing ambulance transfers to project Red/Burn ED wait reduction, Golden-Hour survival lift, and estimated lives saved, wired to `surge --acs-beds --transfer-ambulances --acs-csv-out --transfer-csv-out --plan-json-out`, the GUI **ED Surge** panel, and `Ctrl+K`.
 - **Seismic Retrofit BCR & Repair Crew Scheduler (`seismic_mc.rs`, `Seismic MC` & `Ctrl+K`)**: `optimize_seismic_retrofit_and_crew_schedule` ranks unretrofitted bridges by Benefit-Cost Ratio (`BCR`) under a capital budget (`$M`) to project Bruneau 90-day Resilience Index (`R90`) gains and schedules parallel heavy bridge-repair crews via Weighted Smith's Rule (`w_i / p_i`) vs. FIFO, wired to `seismic-mc --retrofit-budget-m --repair-crews --retrofit-csv-out --retrofit-json-out`, the GUI **Seismic MC** panel, and `Ctrl+K`.
 - **24h Duck-Curve & N-1 Substation Microgrid Audit (`utilities.rs`, `Utilities` & `Ctrl+K`)**: `evaluate_utility_24h_and_contingency_audit` sweeps 24-hour coupled solar PV duck-curve / EV charging ramps, 20-psi fire-hydrant pressure, and EPA RDII sewer `d/D` alongside exhaustive N-1 substation trip cascades (grid-only vs. microgrid/diesel backup recovery) with CLI (`utilities --sweep-24h --diurnal-csv-out --contingency-csv-out --json-out`), GUI **24h Duck-Curve & N-1** panel, and `Ctrl+K` quick-jump execution.

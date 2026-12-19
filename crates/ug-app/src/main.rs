@@ -53,9 +53,10 @@ use ug_core::{
     WarningMobilizationConfig,
     EvacuationStagingStrategy, FfeConfig, FfeIgnitionModel, ShelterSitingAndRoutingPolicy,
     HospitalSurgeConfig, HospitalTransferAcsConfig, MedevacAvionicsRegime,
-    optimize_hospital_surge_transfers_and_acs, PipelineFragilityLaw, PlumePhysicsParams,
-    ResilienceStressConfig, RoadNetwork, RotorcraftAirframeClass,
-    SeismicRetrofitConfig, SeismicScenarioConfig, SimulationWorld, SitingObjectiveModel, UtilityGridsConfig,
+    optimize_hospital_surge_transfers_and_acs, optimize_shelter_clean_air_retrofit_plan,
+    PipelineFragilityLaw, PlumePhysicsParams, ResilienceStressConfig, RoadNetwork,
+    RotorcraftAirframeClass, SeismicRetrofitConfig, SeismicScenarioConfig,
+    ShelterRetrofitPlanConfig, SimulationWorld, SitingObjectiveModel, UtilityGridsConfig,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -791,6 +792,21 @@ enum Commands {
         shelter_csv_out: Option<PathBuf>,
         #[arg(long)]
         json_out: Option<PathBuf>,
+        /// Optional capital budget (`$M`) to run the Clean-Air Shelter Retrofit BCR Portfolio Optimizer.
+        #[arg(long)]
+        retrofit_budget_m: Option<f64>,
+        /// Pool of commercial 600-CFM portable HEPA units available for shelter clean-air deployment.
+        #[arg(long, default_value_t = 60)]
+        hepa_units: usize,
+        /// Pool of 72-hour backup generator & water/sanitation microgrid packages available.
+        #[arg(long, default_value_t = 3)]
+        mobile_generators: usize,
+        /// Optional CSV export path for ranked Clean-Air Shelter Retrofit BCR interventions.
+        #[arg(long)]
+        retrofit_csv_out: Option<PathBuf>,
+        /// Optional JSON export path for the Clean-Air Shelter Retrofit BCR Portfolio report.
+        #[arg(long)]
+        retrofit_json_out: Option<PathBuf>,
     },
     /// Simulate post-earthquake multi-day shelter & hospital commodity resupply VRP (Water, Diesel, MREs & Medical Oxygen)
     Resupply {
@@ -2760,6 +2776,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             backup_lifelines,
             shelter_csv_out,
             json_out,
+            retrofit_budget_m,
+            hepa_units,
+            mobile_generators,
+            retrofit_csv_out,
+            retrofit_json_out,
         } => {
             let mut world =
                 build_world(scenario, osm.as_ref(), None, load_snapshot.as_ref(), Some(0))?;
@@ -2858,6 +2879,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 fs::write(jout, serde_json::to_string_pretty(&rep)?)?;
+            }
+            if retrofit_budget_m.is_some()
+                || retrofit_csv_out.is_some()
+                || retrofit_json_out.is_some()
+            {
+                let pcfg = ShelterRetrofitPlanConfig {
+                    capital_budget_m: retrofit_budget_m.unwrap_or(3.5),
+                    portable_hepa_units_pool: hepa_units,
+                    mobile_generators_pool: mobile_generators,
+                    ..ShelterRetrofitPlanConfig::default()
+                };
+                let plan = optimize_shelter_clean_air_retrofit_plan(&rep, &pcfg);
+                println!(
+                    "--- Clean-Air Shelter Retrofit BCR Portfolio ({:.1} ms | Budget ${:.2}M/${:.2}M | HEPA {}/{} | Gens {}/{}) ---",
+                    plan.solve_time_ms,
+                    plan.budget_spent_m,
+                    pcfg.capital_budget_m,
+                    plan.hepa_units_deployed,
+                    pcfg.portable_hepa_units_pool,
+                    plan.generators_deployed,
+                    pcfg.mobile_generators_pool
+                );
+                println!(
+                    "  Indoor PM2.5      : {:.1} -> {:.1} ug/m3 | Clean-Air Sheltered: {:.1}% -> {:.1}%",
+                    plan.baseline_mean_in_pm25_ug_m3,
+                    plan.post_mean_in_pm25_ug_m3,
+                    plan.baseline_clean_air_pct,
+                    plan.post_clean_air_pct
+                );
+                println!(
+                    "  Capacity & Health : Usable Cots {:.0} -> {:.0} | Unmet {:.1} -> {:.1} | Avoided Resp ED = {:.2} | Portfolio BCR = {:.2}x",
+                    plan.baseline_usable_cots,
+                    plan.post_usable_cots,
+                    plan.baseline_unmet_evacuees,
+                    plan.post_unmet_evacuees,
+                    plan.total_avoided_resp_ed_visits,
+                    plan.portfolio_bcr
+                );
+                for r in plan.rows.iter().filter(|r| r.selected) {
+                    println!(
+                        "    #{} {:<30} | {:<14} | ${:.2}M | InPM {:.1}->{:.1} | +{:.0} cots | ED -{:.2} | BCR {:.2}x",
+                        r.rank,
+                        r.name,
+                        r.intervention.short_label(),
+                        r.capital_cost_m,
+                        r.baseline_in_pm25_ug_m3,
+                        r.post_in_pm25_ug_m3,
+                        r.usable_cots_gained,
+                        r.avoided_resp_ed_visits,
+                        r.bcr_ratio
+                    );
+                }
+                if let Some(rcsv) = retrofit_csv_out {
+                    let bytes = plan.export_csv_path(&rcsv)?;
+                    println!("Exported shelter retrofit BCR CSV ({bytes} B) -> {:?}", rcsv);
+                }
+                if let Some(rjson) = retrofit_json_out {
+                    let bytes = plan.export_json_path(&rjson)?;
+                    println!("Exported shelter retrofit BCR JSON ({bytes} B) -> {:?}", rjson);
+                }
             }
         }
         Commands::Resupply {
