@@ -144,9 +144,11 @@ pub use wtp_turbidity_storage::{
     WtpTurbidityStorageReport, WTP_FACILITY_CSV_HEADER, WTP_TIMELINE_CSV_HEADER,
 };
 pub use ffe_conflagration::{
-    hamada_hazus_spread_rates, run_ffe_conflagration_monte_carlo,
-    scawthorn_hazus_ignition_rate_per_mmsqft, FfeConfig, FfeIgnitionModel, FfeMonteCarloReport,
-    HamadaDirectionalRates, ParcelFfeRiskRow, FFE_PARCEL_CSV_HEADER,
+    hamada_hazus_spread_rates, optimize_ffe_mitigation_portfolio,
+    run_ffe_conflagration_monte_carlo, scawthorn_hazus_ignition_rate_per_mmsqft, FfeConfig,
+    FfeIgnitionModel, FfeMitigationActionRow, FfeMitigationIntervention,
+    FfeMitigationPortfolioConfig, FfeMitigationPortfolioReport, FfeMonteCarloReport,
+    HamadaDirectionalRates, ParcelFfeRiskRow, FFE_MITIGATION_CSV_HEADER, FFE_PARCEL_CSV_HEADER,
 };
 pub use aeromedical_medevac::{
     evaluate_helipad_flight_envelope, koschmieder_smoke_visibility_and_ceiling,
@@ -4188,6 +4190,120 @@ Axis-SummitLookout,ALERTWest,PTZ,40.018,-105.031,230,95,40,true
         let json = serde_json::to_string_pretty(&plan).expect("retrofit plan serializes");
         let parsed: ShelterResiliencePlanReport =
             serde_json::from_str(&json).expect("retrofit plan round-trips");
+        assert_eq!(parsed.rows.len(), plan.rows.len());
+        assert_eq!(
+            parsed.selected_interventions_count,
+            plan.selected_interventions_count
+        );
+    }
+
+    #[test]
+    fn test_ffe_mitigation_bcr_portfolio_monotonicity_resource_caps_and_dry_hydrant_reduction() {
+        let xml = builtin_riverfront_bridges_osm();
+        let net = RoadNetwork::compile(&parse_osm_xml_str(&xml).expect("valid OSM"));
+        let mut world = SimulationWorld::new(net);
+        let sited = world.solve_mclp_station_siting(&MclpSitingConfig {
+            objective_model: SitingObjectiveModel::DaskinMexclp1983,
+            apparatus_busy_prob: 0.35,
+            target_coverage_pct: 95.0,
+            max_stations_budget: 4,
+            ..MclpSitingConfig::default()
+        });
+        world.apply_mclp_siting_solution(&sited);
+
+        let fcfg = FfeConfig {
+            seismic: SeismicScenarioConfig {
+                moment_magnitude_mw: 7.6,
+                rupture_standoff_km: 10.0,
+                vs30_m_per_s: 230.0,
+                monte_carlo_trials: 45,
+                seismic_pipe_replacement_pct: 0.0,
+                critical_lifeline_backup_power: false,
+                ..SeismicScenarioConfig::default()
+            },
+            wind_speed_mps: 11.0,
+            wind_direction_deg: 0.0,
+            seismic_gas_shutoff_pct: 0.0,
+            auxiliary_cistern_coverage_pct: 0.0,
+            ..FfeConfig::default()
+        };
+        let rep = world.run_ffe_monte_carlo(&fcfg);
+        assert!(
+            rep.expected_fire_loss_musd > 0.5,
+            "Stress FFE scenario must generate meaningful fire loss"
+        );
+
+        let small_cfg = FfeMitigationPortfolioConfig {
+            capital_budget_musd: 1.0,
+            max_cisterns: 2,
+            max_pwss_units: 1,
+            ..FfeMitigationPortfolioConfig::default()
+        };
+        let large_cfg = FfeMitigationPortfolioConfig {
+            capital_budget_musd: 7.5,
+            max_cisterns: 6,
+            max_pwss_units: 3,
+            ..FfeMitigationPortfolioConfig::default()
+        };
+
+        let small_plan = optimize_ffe_mitigation_portfolio(&rep, &small_cfg);
+        let large_plan = optimize_ffe_mitigation_portfolio(&rep, &large_cfg);
+
+        assert!(small_plan.budget_spent_musd <= small_cfg.capital_budget_musd + 1e-6);
+        assert!(small_plan.cisterns_deployed <= small_cfg.max_cisterns);
+        assert!(small_plan.pwss_units_deployed <= small_cfg.max_pwss_units);
+
+        assert!(large_plan.budget_spent_musd <= large_cfg.capital_budget_musd + 1e-6);
+        assert!(large_plan.cisterns_deployed <= large_cfg.max_cisterns);
+        assert!(large_plan.pwss_units_deployed <= large_cfg.max_pwss_units);
+        assert!(large_plan.selected_interventions_count >= small_plan.selected_interventions_count);
+        assert!(
+            large_plan.total_avoided_fire_loss_musd
+                >= small_plan.total_avoided_fire_loss_musd - 1e-6,
+            "Larger FFE mitigation budget must avoid at least as much fire loss"
+        );
+        assert!(
+            large_plan.post_expected_fire_loss_musd < large_plan.baseline_expected_fire_loss_musd,
+            "FFE mitigation portfolio must strictly reduce expected conflagration loss"
+        );
+        assert!(
+            large_plan.total_avoided_fire_loss_musd
+                <= large_plan.baseline_expected_fire_loss_musd + 1e-6,
+            "Avoided loss must never exceed baseline expected fire loss"
+        );
+        assert!(large_plan.post_expected_burned_parcels <= large_plan.baseline_expected_burned_parcels);
+        assert!(large_plan.post_dry_hydrant_parcels_pct <= large_plan.baseline_dry_hydrant_parcels_pct);
+        assert!(large_plan.portfolio_bcr > 0.25);
+    }
+
+    #[test]
+    fn test_ffe_mitigation_bcr_portfolio_csv_and_json_roundtrip() {
+        let xml = builtin_riverfront_bridges_osm();
+        let net = RoadNetwork::compile(&parse_osm_xml_str(&xml).expect("valid OSM"));
+        let mut world = SimulationWorld::new(net);
+        let fcfg = FfeConfig {
+            seismic: SeismicScenarioConfig {
+                moment_magnitude_mw: 7.5,
+                monte_carlo_trials: 25,
+                ..SeismicScenarioConfig::default()
+            },
+            wind_speed_mps: 10.0,
+            ..FfeConfig::default()
+        };
+        let rep = world.run_ffe_monte_carlo(&fcfg);
+        let plan = optimize_ffe_mitigation_portfolio(&rep, &FfeMitigationPortfolioConfig::default());
+
+        let csv = plan.to_csv_string();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], FFE_MITIGATION_CSV_HEADER);
+        assert_eq!(lines.len(), plan.rows.len() + 1);
+        for row_line in &lines[1..] {
+            assert_eq!(row_line.split(',').count(), 16);
+        }
+
+        let json = plan.to_json_string().expect("ffe mitigation json serializes");
+        let parsed: FfeMitigationPortfolioReport =
+            serde_json::from_str(&json).expect("ffe mitigation json round-trips");
         assert_eq!(parsed.rows.len(), plan.rows.len());
         assert_eq!(
             parsed.selected_interventions_count,

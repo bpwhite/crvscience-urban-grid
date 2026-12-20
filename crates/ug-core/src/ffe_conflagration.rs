@@ -51,6 +51,7 @@ use std::path::Path;
 use std::time::Instant;
 
 pub const FFE_PARCEL_CSV_HEADER: &str = "parcel_id,zone_code,floor_area_mmsqft,median_pga_g,ignition_prob_pct,dry_hydrant_prob_pct,burn_prob_pct,mean_post_quake_psi,expected_fire_loss_musd";
+pub const FFE_MITIGATION_CSV_HEADER: &str = "rank,selected,parcel_id,zone_code,intervention,capex_musd,cisterns_used,pwss_used,covered_parcels,avoided_fire_loss_musd,avoided_burned_parcels,avoided_displaced_res,dry_hydrant_drop_pp,bcr_ratio,cumulative_capex_musd,cumulative_avoided_loss_musd";
 
 const SQFT_PER_M2: f64 = 10.763_910_4;
 
@@ -1254,5 +1255,671 @@ pub fn run_ffe_conflagration_monte_carlo(
         polar_spread_envelope_60m,
         parcel_risks,
         solve_time_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+/// Targeted Fire-Following-Earthquake (`FFE`) physical countermeasure class for parcel- and district-level
+/// Benefit-Cost Ratio (`BCR`) portfolio optimization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FfeMitigationIntervention {
+    /// 75,000-gallon San Francisco AWSS-class buried reinforced-concrete seismic fire cistern (`165 m` hose-lay radius).
+    AuxiliarySeismicCistern,
+    /// ASCE 25-16 Seismic Automatic Gas Shutoff Valve (`AGSV`) cluster mandate cutting gas-appliance ignitions (`-48%`).
+    SeismicGasShutoffMandate,
+    /// Portable Water Supply System (`PWSS`) 5-inch Large-Diameter Hose (`LDH`) tender & manifold bridging dry-hydrant clusters.
+    PortableWaterSupplyHoseTender,
+    /// Class-A non-combustible siding/roofing + masonry parapet firebreak slowing Hamada downwind conflagration spread.
+    FireResistiveFirebreakHardening,
+}
+
+impl FfeMitigationIntervention {
+    pub const ALL: [Self; 4] = [
+        Self::AuxiliarySeismicCistern,
+        Self::SeismicGasShutoffMandate,
+        Self::PortableWaterSupplyHoseTender,
+        Self::FireResistiveFirebreakHardening,
+    ];
+
+    pub fn code_rank(self) -> usize {
+        match self {
+            Self::AuxiliarySeismicCistern => 0,
+            Self::SeismicGasShutoffMandate => 1,
+            Self::PortableWaterSupplyHoseTender => 2,
+            Self::FireResistiveFirebreakHardening => 3,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::AuxiliarySeismicCistern => "AWSS-Cistern",
+            Self::SeismicGasShutoffMandate => "AGSV-Valves",
+            Self::PortableWaterSupplyHoseTender => "PWSS-HoseTender",
+            Self::FireResistiveFirebreakHardening => "ClassA-Firebreak",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AuxiliarySeismicCistern => "75k-Gal Seismic Auxiliary Fire Cistern (AWSS)",
+            Self::SeismicGasShutoffMandate => "ASCE 25-16 Seismic Automatic Gas Shutoff (AGSV)",
+            Self::PortableWaterSupplyHoseTender => "Portable Water Supply 5-in LDH Hose Tender (PWSS)",
+            Self::FireResistiveFirebreakHardening => "Class-A Cladding & Masonry Parapet Firebreak",
+        }
+    }
+
+    #[inline]
+    pub fn cisterns_required(self) -> usize {
+        usize::from(matches!(self, Self::AuxiliarySeismicCistern))
+    }
+
+    #[inline]
+    pub fn pwss_required(self) -> usize {
+        usize::from(matches!(self, Self::PortableWaterSupplyHoseTender))
+    }
+
+    /// Capital cost (`$M`) grounded in municipal AWSS cistern (`$0.42M`), ASCE 25-16 gas valve retrofit,
+    /// PWSS hose-tender procurement (`$0.28M`), and Class-A corridor firebreak hardening benchmarks.
+    #[inline]
+    pub fn capex_musd(self, floor_area_mmsqft: f64, zone: ZoneCode) -> f64 {
+        let tfa = floor_area_mmsqft.max(0.01);
+        match self {
+            Self::AuxiliarySeismicCistern => 0.42,
+            Self::SeismicGasShutoffMandate => {
+                let mult = match zone {
+                    ZoneCode::IND | ZoneCode::MU4 => 1.15,
+                    ZoneCode::CBD => 1.25,
+                    _ => 1.0,
+                };
+                (0.08 + 0.14 * tfa * mult).clamp(0.09, 0.55)
+            }
+            Self::PortableWaterSupplyHoseTender => 0.28,
+            Self::FireResistiveFirebreakHardening => {
+                let mult = match zone {
+                    ZoneCode::R3 => 0.92,
+                    ZoneCode::R1 => 0.85,
+                    ZoneCode::MU4 => 1.12,
+                    ZoneCode::IND => 1.18,
+                    ZoneCode::CBD => 1.30,
+                    ZoneCode::PARK => 0.50,
+                };
+                (0.28 + 0.26 * tfa * mult).clamp(0.30, 1.15)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FfeMitigationPortfolioConfig {
+    /// Capital budget ceiling (`$M`, default `$6.0M`).
+    pub capital_budget_musd: f64,
+    /// Maximum number of buried 75,000-gal AWSS seismic fire cisterns deployable in this capital cycle.
+    pub max_cisterns: usize,
+    /// Maximum number of mobile `PWSS` 5-inch Large-Diameter Hose tender units deployable.
+    pub max_pwss_units: usize,
+    /// Effective hydrant/suction hose-lay service radius of an AWSS cistern (`meters`, default `165 m`).
+    pub cistern_service_radius_m: f64,
+    /// Effective 5-inch LDH relay radius of a `PWSS` hose tender (`meters`, default `240 m`).
+    pub pwss_relay_radius_m: f64,
+}
+
+impl Default for FfeMitigationPortfolioConfig {
+    fn default() -> Self {
+        Self {
+            capital_budget_musd: 6.0,
+            max_cisterns: 6,
+            max_pwss_units: 3,
+            cistern_service_radius_m: 165.0,
+            pwss_relay_radius_m: 240.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FfeMitigationActionRow {
+    pub rank: usize,
+    pub selected: bool,
+    pub parcel_id: usize,
+    pub zone_code: ZoneCode,
+    pub intervention: FfeMitigationIntervention,
+    pub capex_musd: f64,
+    pub cisterns_used: usize,
+    pub pwss_used: usize,
+    pub covered_parcels: usize,
+    pub avoided_fire_loss_musd: f64,
+    pub avoided_burned_parcels: f64,
+    pub avoided_displaced_res: f64,
+    pub dry_hydrant_drop_pp: f64,
+    pub bcr_ratio: f64,
+    pub cumulative_capex_musd: f64,
+    pub cumulative_avoided_loss_musd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FfeMitigationPortfolioReport {
+    pub config: FfeMitigationPortfolioConfig,
+    pub solve_time_ms: f64,
+    pub baseline_expected_fire_loss_musd: f64,
+    pub post_expected_fire_loss_musd: f64,
+    pub total_avoided_fire_loss_musd: f64,
+    pub baseline_expected_burned_parcels: f64,
+    pub post_expected_burned_parcels: f64,
+    pub total_avoided_burned_parcels: f64,
+    pub baseline_expected_displaced_res: f64,
+    pub post_expected_displaced_res: f64,
+    pub total_avoided_displaced_res: f64,
+    pub baseline_dry_hydrant_parcels_pct: f64,
+    pub post_dry_hydrant_parcels_pct: f64,
+    pub budget_spent_musd: f64,
+    pub selected_interventions_count: usize,
+    pub cisterns_deployed: usize,
+    pub pwss_units_deployed: usize,
+    pub agsv_clusters_deployed: usize,
+    pub firebreaks_deployed: usize,
+    pub portfolio_bcr: f64,
+    pub net_benefit_musd: f64,
+    pub rows: Vec<FfeMitigationActionRow>,
+}
+
+impl FfeMitigationPortfolioReport {
+    pub fn to_csv_string(&self) -> String {
+        let mut out = String::with_capacity(256 + self.rows.len() * 140);
+        out.push_str(FFE_MITIGATION_CSV_HEADER);
+        out.push('\n');
+        for r in &self.rows {
+            out.push_str(&format!(
+                "{},{},{},{:?},{},{:.3},{},{},{},{:.4},{:.3},{:.2},{:.2},{:.3},{:.3},{:.4}\n",
+                r.rank,
+                r.selected,
+                r.parcel_id,
+                r.zone_code,
+                r.intervention.short_label(),
+                r.capex_musd,
+                r.cisterns_used,
+                r.pwss_used,
+                r.covered_parcels,
+                r.avoided_fire_loss_musd,
+                r.avoided_burned_parcels,
+                r.avoided_displaced_res,
+                r.dry_hydrant_drop_pp,
+                r.bcr_ratio,
+                r.cumulative_capex_musd,
+                r.cumulative_avoided_loss_musd,
+            ));
+        }
+        out
+    }
+
+    pub fn export_csv_path(&self, path: &Path) -> io::Result<usize> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let body = self.to_csv_string();
+        let bytes = body.len();
+        fs::write(path, body)?;
+        Ok(bytes)
+    }
+
+    pub fn to_json_string(&self) -> io::Result<String> {
+        serde_json::to_string_pretty(self).map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+    }
+
+    pub fn export_json_path(&self, path: &Path) -> io::Result<usize> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let body = self.to_json_string()?;
+        let bytes = body.len();
+        fs::write(path, body)?;
+        Ok(bytes)
+    }
+}
+
+/// Solves a capital-budget, AWSS-cistern, and PWSS-hose-tender constrained Benefit-Cost Ratio (`BCR`)
+/// Fire-Following-Earthquake mitigation portfolio coupled to Hamada directional downwind exposure and
+/// `< 20 psi` dry-hydrant vulnerabilities from [`FfeMonteCarloReport`].
+///
+/// Tracks per-parcel residual loss, residual burn probability, and residual dry-hydrant probability
+/// across iterative greedy marginal-BCR selections so overlapping measures obey multiplicative
+/// diminishing returns and never double-count or exceed baseline expected conflagration losses.
+pub fn optimize_ffe_mitigation_portfolio(
+    report: &FfeMonteCarloReport,
+    cfg: &FfeMitigationPortfolioConfig,
+) -> FfeMitigationPortfolioReport {
+    let t0 = Instant::now();
+    let n = report.parcel_risks.len();
+    let budget_cap = cfg.capital_budget_musd.max(0.0);
+    let cistern_r = cfg.cistern_service_radius_m.clamp(60.0, 450.0);
+    let pwss_r = cfg.pwss_relay_radius_m.clamp(90.0, 600.0);
+
+    let baseline_loss = report.expected_fire_loss_musd.max(0.0);
+    let baseline_burned = report.expected_burned_parcels.max(0.0);
+    let baseline_displaced = report.expected_displaced_residents.max(0.0);
+    let baseline_dry_pct = report.dry_hydrant_parcels_pct.clamp(0.0, 100.0);
+
+    if n == 0 {
+        return FfeMitigationPortfolioReport {
+            config: cfg.clone(),
+            solve_time_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            baseline_expected_fire_loss_musd: baseline_loss,
+            post_expected_fire_loss_musd: baseline_loss,
+            total_avoided_fire_loss_musd: 0.0,
+            baseline_expected_burned_parcels: baseline_burned,
+            post_expected_burned_parcels: baseline_burned,
+            total_avoided_burned_parcels: 0.0,
+            baseline_expected_displaced_res: baseline_displaced,
+            post_expected_displaced_res: baseline_displaced,
+            total_avoided_displaced_res: 0.0,
+            baseline_dry_hydrant_parcels_pct: baseline_dry_pct,
+            post_dry_hydrant_parcels_pct: baseline_dry_pct,
+            budget_spent_musd: 0.0,
+            selected_interventions_count: 0,
+            cisterns_deployed: 0,
+            pwss_units_deployed: 0,
+            agsv_clusters_deployed: 0,
+            firebreaks_deployed: 0,
+            portfolio_bcr: 0.0,
+            net_benefit_musd: 0.0,
+            rows: Vec::new(),
+        };
+    }
+
+    // Scale parcel row sums gently to exact report totals so portfolio avoidance stays strictly
+    // synchronized with `report.expected_fire_loss_musd`, `expected_burned_parcels`, and `displaced`.
+    let raw_loss_sum: f64 = report
+        .parcel_risks
+        .iter()
+        .map(|r| r.expected_fire_loss_musd.max(0.0))
+        .sum();
+    let loss_scale = if raw_loss_sum > 1e-9 && baseline_loss > 1e-9 {
+        baseline_loss / raw_loss_sum
+    } else {
+        1.0
+    };
+    let raw_burn_sum: f64 = report
+        .parcel_risks
+        .iter()
+        .map(|r| (r.burn_prob_pct / 100.0).clamp(0.0, 1.0))
+        .sum();
+    let burn_scale = if raw_burn_sum > 1e-9 && baseline_burned > 1e-9 {
+        baseline_burned / raw_burn_sum
+    } else {
+        1.0
+    };
+    let disp_per_burned = if baseline_burned > 1e-6 {
+        baseline_displaced / baseline_burned
+    } else {
+        0.0
+    };
+
+    let mut rem_loss: Vec<f64> = report
+        .parcel_risks
+        .iter()
+        .map(|r| r.expected_fire_loss_musd.max(0.0) * loss_scale)
+        .collect();
+    let mut rem_burn: Vec<f64> = report
+        .parcel_risks
+        .iter()
+        .map(|r| (r.burn_prob_pct / 100.0).clamp(0.0, 1.0) * burn_scale)
+        .collect();
+    let mut rem_dry: Vec<f64> = report
+        .parcel_risks
+        .iter()
+        .map(|r| r.dry_hydrant_prob_pct.clamp(0.0, 100.0))
+        .collect();
+
+    // Precompute Hamada directional downwind coupling weights `(neighbor_idx, downwind_weight)` for each parcel.
+    let wind_rad = report.config.wind_direction_deg.to_radians();
+    let wind_ux = wind_rad.cos();
+    let wind_uy = wind_rad.sin();
+    let mut downwind_adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    let mut cistern_adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    let mut pwss_adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+
+    for i in 0..n {
+        let pi = &report.parcel_risks[i];
+        let rates = hamada_hazus_spread_rates(pi.zone_code, report.config.wind_speed_mps);
+        let reach_m = (rates.v_down_m_min * 45.0).clamp(95.0, 320.0);
+        for j in 0..n {
+            if i == j {
+                continue;
+            }
+            let pj = &report.parcel_risks[j];
+            let dx = pj.center.x - pi.center.x;
+            let dy = pj.center.y - pi.center.y;
+            let d = dx.hypot(dy);
+            if d <= cistern_r {
+                let taper = (1.0 - 0.38 * (d / cistern_r)).clamp(0.55, 1.0);
+                cistern_adj[i].push((j, taper));
+            }
+            if d <= pwss_r {
+                let taper = (1.0 - 0.50 * (d / pwss_r)).clamp(0.42, 1.0);
+                pwss_adj[i].push((j, taper));
+            }
+            if d > 1.0 && d <= reach_m && pj.zone_code != ZoneCode::PARK {
+                let cos_a = (dx * wind_ux + dy * wind_uy) / d;
+                // Downwind cone receives strong Hamada conflagration coupling; crosswind/upwind much weaker
+                let dir_w = if cos_a >= 0.25 {
+                    0.50 + 0.50 * cos_a
+                } else if cos_a >= -0.20 {
+                    0.22
+                } else {
+                    0.06
+                };
+                let dist_w = (1.0 - d / (reach_m * 1.15)).clamp(0.10, 1.0);
+                let w = dir_w * dist_w;
+                if w >= 0.10 {
+                    downwind_adj[i].push((j, w));
+                }
+            }
+        }
+    }
+
+    // Evaluate marginal effect of `(parcel_idx, intervention)` against current residual state.
+    let eval_candidate = |p_idx: usize,
+                          kind: FfeMitigationIntervention,
+                          rem_loss_cur: &[f64],
+                          rem_burn_cur: &[f64],
+                          rem_dry_cur: &[f64]|
+     -> (f64, Vec<(usize, f64, f64, f64)>) {
+        let p = &report.parcel_risks[p_idx];
+        let capex = kind.capex_musd(p.floor_area_mmsqft, p.zone_code);
+        let mut effects: Vec<(usize, f64, f64, f64)> = Vec::new(); // (idx, loss_frac, burn_frac, dry_frac)
+        let agsv_already = (report.config.seismic_gas_shutoff_pct / 100.0).clamp(0.0, 1.0);
+        let cist_already = (report.config.auxiliary_cistern_coverage_pct / 100.0).clamp(0.0, 1.0);
+
+        match kind {
+            FfeMitigationIntervention::AuxiliarySeismicCistern => {
+                // Eliminates `<20 psi` dry-hydrant failure across host + radius neighbors, preventing dry escapes.
+                let dry_headroom = (1.0 - 0.65 * cist_already).clamp(0.25, 1.0);
+                let host_dry_frac = (0.82 * dry_headroom).clamp(0.0, 0.90);
+                let host_dry_share = (rem_dry_cur[p_idx] / 100.0).clamp(0.08, 1.0);
+                let host_loss_frac = (0.58 * host_dry_share * host_dry_frac).clamp(0.0, 0.72);
+                effects.push((p_idx, host_loss_frac, host_loss_frac, host_dry_frac));
+                for &(nb, taper) in &cistern_adj[p_idx] {
+                    let nb_dry_frac = (0.72 * taper * dry_headroom).clamp(0.0, 0.85);
+                    let nb_dry_share = (rem_dry_cur[nb] / 100.0).clamp(0.05, 1.0);
+                    let nb_loss_frac = (0.44 * taper * nb_dry_share * nb_dry_frac).clamp(0.0, 0.62);
+                    if nb_loss_frac > 1e-4 || (rem_dry_cur[nb] * nb_dry_frac) > 0.25 {
+                        effects.push((nb, nb_loss_frac, nb_loss_frac, nb_dry_frac));
+                    }
+                }
+            }
+            FfeMitigationIntervention::SeismicGasShutoffMandate => {
+                // Cuts gas-appliance ignitions (`-48%` unmitigated) & stops downwind Hamada cascade from this source.
+                let gas_headroom = (1.0 - agsv_already).clamp(0.10, 1.0);
+                let host_frac = (0.44 * gas_headroom).clamp(0.0, 0.48);
+                effects.push((p_idx, host_frac, host_frac, 0.0));
+                let ig_factor = (p.ignition_prob_pct / 25.0).clamp(0.15, 1.0);
+                for &(nb, w) in &downwind_adj[p_idx] {
+                    let nb_frac = (0.24 * w * ig_factor * gas_headroom).clamp(0.0, 0.30);
+                    if nb_frac > 1e-4 {
+                        effects.push((nb, nb_frac, nb_frac, 0.0));
+                    }
+                }
+            }
+            FfeMitigationIntervention::PortableWaterSupplyHoseTender => {
+                // Mobile 5-in LDH relay bridges high-pressure supply to dry-hydrant clusters across 240 m.
+                let dry_headroom = (1.0 - 0.55 * cist_already).clamp(0.30, 1.0);
+                let host_dry_frac = (0.68 * dry_headroom).clamp(0.0, 0.80);
+                let host_dry_share = (rem_dry_cur[p_idx] / 100.0).clamp(0.08, 1.0);
+                let host_loss_frac = (0.48 * host_dry_share * host_dry_frac).clamp(0.0, 0.60);
+                effects.push((p_idx, host_loss_frac, host_loss_frac, host_dry_frac));
+                for &(nb, taper) in &pwss_adj[p_idx] {
+                    let nb_dry_frac = (0.50 * taper * dry_headroom).clamp(0.0, 0.65);
+                    let nb_dry_share = (rem_dry_cur[nb] / 100.0).clamp(0.05, 1.0);
+                    let nb_loss_frac = (0.32 * taper * nb_dry_share * nb_dry_frac).clamp(0.0, 0.45);
+                    if nb_loss_frac > 1e-4 || (rem_dry_cur[nb] * nb_dry_frac) > 0.25 {
+                        effects.push((nb, nb_loss_frac, nb_loss_frac, nb_dry_frac));
+                    }
+                }
+            }
+            FfeMitigationIntervention::FireResistiveFirebreakHardening => {
+                // Non-combustible cladding & masonry parapets suppress block-to-block Hamada downwind propagation.
+                let wood_vuln: f64 = match p.zone_code {
+                    ZoneCode::R3 => 1.00,
+                    ZoneCode::R1 => 0.92,
+                    ZoneCode::MU4 => 0.78,
+                    ZoneCode::IND => 0.70,
+                    ZoneCode::CBD => 0.35,
+                    ZoneCode::PARK => 0.0,
+                };
+                if wood_vuln <= 0.01 {
+                    return (capex, effects);
+                }
+                let host_frac = (0.46 * wood_vuln).clamp(0.0, 0.52);
+                effects.push((p_idx, host_frac, host_frac, 0.0));
+                for &(nb, w) in &downwind_adj[p_idx] {
+                    let nb_frac = (0.34 * w * wood_vuln).clamp(0.0, 0.38);
+                    if nb_frac > 1e-4 {
+                        effects.push((nb, nb_frac, nb_frac, 0.0));
+                    }
+                }
+            }
+        }
+        let _ = (rem_loss_cur, rem_burn_cur);
+        (capex, effects)
+    };
+
+    let mut used_pairs: Vec<Vec<bool>> = vec![vec![false; 4]; n];
+    let mut budget_left = budget_cap;
+    let mut cisterns_left = cfg.max_cisterns;
+    let mut pwss_left = cfg.max_pwss_units;
+
+    let mut selected_rows: Vec<FfeMitigationActionRow> = Vec::new();
+    let mut cum_capex = 0.0_f64;
+    let mut cum_avoided_loss = 0.0_f64;
+    let mut total_avoided_burned = 0.0_f64;
+    let mut cisterns_deployed = 0usize;
+    let mut pwss_deployed = 0usize;
+    let mut agsv_deployed = 0usize;
+    let mut firebreaks_deployed = 0usize;
+
+    // Iterative greedy marginal-BCR solver (bounded by 4*N iterations)
+    loop {
+        let mut best: Option<(usize, FfeMitigationIntervention, f64, f64, f64, f64, Vec<(usize, f64, f64, f64)>)> = None;
+
+        for p_idx in 0..n {
+            if report.parcel_risks[p_idx].zone_code == ZoneCode::PARK {
+                continue;
+            }
+            for kind in FfeMitigationIntervention::ALL {
+                let k_idx = kind.code_rank();
+                if used_pairs[p_idx][k_idx] {
+                    continue;
+                }
+                if kind.cisterns_required() > cisterns_left || kind.pwss_required() > pwss_left {
+                    continue;
+                }
+                let (capex, effects) = eval_candidate(p_idx, kind, &rem_loss, &rem_burn, &rem_dry);
+                if capex <= 1e-9 || capex > budget_left + 1e-9 || effects.is_empty() {
+                    continue;
+                }
+                let mut d_loss = 0.0_f64;
+                let mut d_burn = 0.0_f64;
+                let mut d_dry_sum = 0.0_f64;
+                for &(idx, lf, bf, df) in &effects {
+                    d_loss += rem_loss[idx] * lf;
+                    d_burn += rem_burn[idx] * bf;
+                    d_dry_sum += rem_dry[idx] * df;
+                }
+                let bcr = d_loss / capex;
+                if d_loss <= 1e-4 || bcr < 0.25 {
+                    continue;
+                }
+                let dry_drop_pp = d_dry_sum / (n as f64);
+                let replace = match &best {
+                    None => true,
+                    Some((bp, bk, _, _, _, best_bcr, _)) => {
+                        if (bcr - *best_bcr).abs() > 1e-9 {
+                            bcr > *best_bcr
+                        } else {
+                            (report.parcel_risks[p_idx].parcel_id, k_idx)
+                                < (report.parcel_risks[*bp].parcel_id, bk.code_rank())
+                        }
+                    }
+                };
+                if replace {
+                    best = Some((p_idx, kind, capex, d_loss, d_burn, dry_drop_pp, effects));
+                }
+            }
+        }
+
+        let Some((p_idx, kind, capex, d_loss, d_burn, dry_drop_pp, effects)) = best else {
+            break;
+        };
+
+        used_pairs[p_idx][kind.code_rank()] = true;
+        budget_left = (budget_left - capex).max(0.0);
+        cisterns_left = cisterns_left.saturating_sub(kind.cisterns_required());
+        pwss_left = pwss_left.saturating_sub(kind.pwss_required());
+
+        let mut covered = 0usize;
+        for &(idx, lf, bf, df) in &effects {
+            if rem_loss[idx] * lf > 1e-5 || rem_dry[idx] * df > 0.1 {
+                covered += 1;
+            }
+            rem_loss[idx] = (rem_loss[idx] * (1.0 - lf)).max(0.0);
+            rem_burn[idx] = (rem_burn[idx] * (1.0 - bf)).max(0.0);
+            rem_dry[idx] = (rem_dry[idx] * (1.0 - df)).max(0.0);
+        }
+
+        cum_capex += capex;
+        cum_avoided_loss += d_loss;
+        total_avoided_burned += d_burn;
+        match kind {
+            FfeMitigationIntervention::AuxiliarySeismicCistern => cisterns_deployed += 1,
+            FfeMitigationIntervention::SeismicGasShutoffMandate => agsv_deployed += 1,
+            FfeMitigationIntervention::PortableWaterSupplyHoseTender => pwss_deployed += 1,
+            FfeMitigationIntervention::FireResistiveFirebreakHardening => firebreaks_deployed += 1,
+        }
+
+        let rank = selected_rows.len() + 1;
+        selected_rows.push(FfeMitigationActionRow {
+            rank,
+            selected: true,
+            parcel_id: report.parcel_risks[p_idx].parcel_id,
+            zone_code: report.parcel_risks[p_idx].zone_code,
+            intervention: kind,
+            capex_musd: capex,
+            cisterns_used: kind.cisterns_required(),
+            pwss_used: kind.pwss_required(),
+            covered_parcels: covered.max(1),
+            avoided_fire_loss_musd: d_loss,
+            avoided_burned_parcels: d_burn,
+            avoided_displaced_res: d_burn * disp_per_burned,
+            dry_hydrant_drop_pp: dry_drop_pp,
+            bcr_ratio: d_loss / capex,
+            cumulative_capex_musd: cum_capex,
+            cumulative_avoided_loss_musd: cum_avoided_loss,
+        });
+    }
+
+    // Collect top unselected runner-up candidates for transparency in CSV/JSON reports
+    let mut runner_ups: Vec<FfeMitigationActionRow> = Vec::new();
+    for p_idx in 0..n {
+        if report.parcel_risks[p_idx].zone_code == ZoneCode::PARK {
+            continue;
+        }
+        for kind in FfeMitigationIntervention::ALL {
+            if used_pairs[p_idx][kind.code_rank()] {
+                continue;
+            }
+            let (capex, effects) = eval_candidate(p_idx, kind, &rem_loss, &rem_burn, &rem_dry);
+            if capex <= 1e-9 || effects.is_empty() {
+                continue;
+            }
+            let mut d_loss = 0.0_f64;
+            let mut d_burn = 0.0_f64;
+            let mut d_dry_sum = 0.0_f64;
+            let mut covered = 0usize;
+            for &(idx, lf, bf, df) in &effects {
+                let dl = rem_loss[idx] * lf;
+                let dd = rem_dry[idx] * df;
+                if dl > 1e-5 || dd > 0.1 {
+                    covered += 1;
+                }
+                d_loss += dl;
+                d_burn += rem_burn[idx] * bf;
+                d_dry_sum += dd;
+            }
+            if d_loss <= 1e-4 {
+                continue;
+            }
+            runner_ups.push(FfeMitigationActionRow {
+                rank: 0,
+                selected: false,
+                parcel_id: report.parcel_risks[p_idx].parcel_id,
+                zone_code: report.parcel_risks[p_idx].zone_code,
+                intervention: kind,
+                capex_musd: capex,
+                cisterns_used: kind.cisterns_required(),
+                pwss_used: kind.pwss_required(),
+                covered_parcels: covered.max(1),
+                avoided_fire_loss_musd: d_loss,
+                avoided_burned_parcels: d_burn,
+                avoided_displaced_res: d_burn * disp_per_burned,
+                dry_hydrant_drop_pp: d_dry_sum / (n as f64),
+                bcr_ratio: d_loss / capex,
+                cumulative_capex_musd: cum_capex,
+                cumulative_avoided_loss_musd: cum_avoided_loss,
+            });
+        }
+    }
+    runner_ups.sort_by(|a, b| {
+        b.bcr_ratio
+            .partial_cmp(&a.bcr_ratio)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.parcel_id.cmp(&b.parcel_id))
+            .then_with(|| a.intervention.code_rank().cmp(&b.intervention.code_rank()))
+    });
+    runner_ups.truncate(12);
+
+    let selected_count = selected_rows.len();
+    let mut rows = selected_rows;
+    for mut r in runner_ups {
+        r.rank = rows.len() + 1;
+        rows.push(r);
+    }
+
+    let total_avoided_loss = cum_avoided_loss.min(baseline_loss);
+    let post_loss = (baseline_loss - total_avoided_loss).max(0.0);
+    let total_avoided_burned = total_avoided_burned.min(baseline_burned);
+    let post_burned = (baseline_burned - total_avoided_burned).max(0.0);
+    let total_avoided_displaced = (total_avoided_burned * disp_per_burned).min(baseline_displaced);
+    let post_displaced = (baseline_displaced - total_avoided_displaced).max(0.0);
+    let post_dry_pct = (rem_dry.iter().sum::<f64>() / (n as f64)).clamp(0.0, baseline_dry_pct);
+    let portfolio_bcr = if cum_capex > 1e-9 {
+        total_avoided_loss / cum_capex
+    } else {
+        0.0
+    };
+
+    FfeMitigationPortfolioReport {
+        config: cfg.clone(),
+        solve_time_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        baseline_expected_fire_loss_musd: baseline_loss,
+        post_expected_fire_loss_musd: post_loss,
+        total_avoided_fire_loss_musd: total_avoided_loss,
+        baseline_expected_burned_parcels: baseline_burned,
+        post_expected_burned_parcels: post_burned,
+        total_avoided_burned_parcels: total_avoided_burned,
+        baseline_expected_displaced_res: baseline_displaced,
+        post_expected_displaced_res: post_displaced,
+        total_avoided_displaced_res: total_avoided_displaced,
+        baseline_dry_hydrant_parcels_pct: baseline_dry_pct,
+        post_dry_hydrant_parcels_pct: post_dry_pct,
+        budget_spent_musd: cum_capex,
+        selected_interventions_count: selected_count,
+        cisterns_deployed,
+        pwss_units_deployed: pwss_deployed,
+        agsv_clusters_deployed: agsv_deployed,
+        firebreaks_deployed,
+        portfolio_bcr,
+        net_benefit_musd: total_avoided_loss - cum_capex,
+        rows,
     }
 }

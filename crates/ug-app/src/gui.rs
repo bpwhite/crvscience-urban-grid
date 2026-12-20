@@ -53,9 +53,9 @@ use ug_core::{
     DiurnalRedistrictingReport, DiurnalWindowPreset, EmergencySheltersConfig,
     EmergencySheltersReport, EvacuationContraflowConfig, EvacuationContraflowReport,
     EvacuationStagingStrategy, ShelterSitingAndRoutingPolicy, FfeConfig, FfeIgnitionModel,
-    FfeMonteCarloReport, HelipadStructuralType, HospitalSurgeConfig,
+    FfeMitigationPortfolioConfig, FfeMonteCarloReport, HelipadStructuralType, HospitalSurgeConfig,
     HospitalSurgeMonteCarloReport, HospitalTransferAcsConfig, HospitalTraumaDesignation,
-    HypercubeReport, optimize_hospital_surge_transfers_and_acs,
+    HypercubeReport, optimize_ffe_mitigation_portfolio, optimize_hospital_surge_transfers_and_acs,
     optimize_shelter_clean_air_retrofit_plan, ShelterRetrofitPlanConfig,
     MclpOptimizationReport, MclpSitingConfig, MedevacAvionicsRegime, RedistrictingConfig,
     RotorcraftAirframeClass, RedistrictingObjectiveMode, RedistrictingReport, MclpWeightingMode,
@@ -427,6 +427,9 @@ pub struct UrbanGridGuiApp {
     ffe_cfg: FfeConfig,
     latest_ffe_report: Option<FfeMonteCarloReport>,
     ffe_csv_path: String,
+    ffe_mitigation_budget_m: f64,
+    ffe_cistern_pool: usize,
+    ffe_pwss_pool: usize,
     surge_cfg: HospitalSurgeConfig,
     latest_surge_report: Option<HospitalSurgeMonteCarloReport>,
     surge_ab_summary: Option<String>,
@@ -630,6 +633,9 @@ impl UrbanGridGuiApp {
             ffe_cfg: FfeConfig::default(),
             latest_ffe_report: None,
             ffe_csv_path: "exports/ffe_conflagration_risk.csv".to_string(),
+            ffe_mitigation_budget_m: 6.0,
+            ffe_cistern_pool: 6,
+            ffe_pwss_pool: 3,
             surge_cfg: HospitalSurgeConfig::default(),
             latest_surge_report: None,
             surge_ab_summary: None,
@@ -1088,7 +1094,7 @@ impl UrbanGridGuiApp {
                     Option<StressSubMode>,
                     HeatmapLayer,
                     ViewportTool,
-                ); 33] = [
+                ); 34] = [
                     (
                         "Traffic & Signals",
                         "Signal Control, Max-Pressure & EVP Green-Wave Preemption",
@@ -1196,6 +1202,14 @@ impl UrbanGridGuiApp {
                     (
                         "FFE Conflagration",
                         "Scawthorn Post-Quake Ignitions, Hamada Wind Spread & Low-psi Hydrants",
+                        DockTab::ResilienceStress,
+                        Some(StressSubMode::FireFollowingQuake),
+                        HeatmapLayer::FireFollowingQuake,
+                        ViewportTool::Inspect,
+                    ),
+                    (
+                        "FFE Mitigation BCR Portfolio",
+                        "Budgeted AWSS Cisterns, ASCE 25-16 AGSV Valves, PWSS Hose Tenders & Class-A Firebreaks",
                         DockTab::ResilienceStress,
                         Some(StressSubMode::FireFollowingQuake),
                         HeatmapLayer::FireFollowingQuake,
@@ -6718,6 +6732,104 @@ Sky = Fire-Res CBD",
                                             Err(e) => {
                                                 self.set_io_err(format!("CSV failed: {e}"));
                                             }
+                                        }
+                                    }
+                                });
+
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new(
+                                        "FFE Mitigation BCR Portfolio Optimizer (AWSS / AGSV / PWSS)",
+                                    )
+                                    .strong(),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Budget ($M):");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.ffe_mitigation_budget_m)
+                                            .range(0.0..=30.0)
+                                            .speed(0.25)
+                                            .fixed_decimals(2),
+                                    );
+                                    ui.label("Cisterns:");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.ffe_cistern_pool)
+                                            .range(0..=20)
+                                            .speed(1),
+                                    );
+                                    ui.label("PWSS:");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.ffe_pwss_pool)
+                                            .range(0..=10)
+                                            .speed(1),
+                                    );
+                                });
+                                let mcfg = FfeMitigationPortfolioConfig {
+                                    capital_budget_musd: self.ffe_mitigation_budget_m,
+                                    max_cisterns: self.ffe_cistern_pool,
+                                    max_pwss_units: self.ffe_pwss_pool,
+                                    ..FfeMitigationPortfolioConfig::default()
+                                };
+                                let mplan = optimize_ffe_mitigation_portfolio(&frep, &mcfg);
+                                ui.monospace(format!(
+                                    "Spent  : ${:.2}M/${:.2}M | {} acts (Cist {}/{}, PWSS {}/{}, AGSV {}, Brk {})\nLoss   : ${:.2}M -> ${:.2}M (-${:.2}M) | BCR {:.2}x (Net ${:.2}M)\nImpact : Burn {:.2} -> {:.2} | DryHyd {:.1}% -> {:.1}% | Displ {:.0} -> {:.0}",
+                                    mplan.budget_spent_musd,
+                                    mcfg.capital_budget_musd,
+                                    mplan.selected_interventions_count,
+                                    mplan.cisterns_deployed,
+                                    mcfg.max_cisterns,
+                                    mplan.pwss_units_deployed,
+                                    mcfg.max_pwss_units,
+                                    mplan.agsv_clusters_deployed,
+                                    mplan.firebreaks_deployed,
+                                    mplan.baseline_expected_fire_loss_musd,
+                                    mplan.post_expected_fire_loss_musd,
+                                    mplan.total_avoided_fire_loss_musd,
+                                    mplan.portfolio_bcr,
+                                    mplan.net_benefit_musd,
+                                    mplan.baseline_expected_burned_parcels,
+                                    mplan.post_expected_burned_parcels,
+                                    mplan.baseline_dry_hydrant_parcels_pct,
+                                    mplan.post_dry_hydrant_parcels_pct,
+                                    mplan.baseline_expected_displaced_res,
+                                    mplan.post_expected_displaced_res,
+                                ));
+                                for r in mplan.rows.iter().filter(|r| r.selected).take(5) {
+                                    ui.small(format!(
+                                        "  #{} P#{} ({:?}) [{}] ${:.2}M | -${:.2}M | -{:.1}pp dry | BCR {:.2}x",
+                                        r.rank,
+                                        r.parcel_id,
+                                        r.zone_code,
+                                        r.intervention.short_label(),
+                                        r.capex_musd,
+                                        r.avoided_fire_loss_musd,
+                                        r.dry_hydrant_drop_pp,
+                                        r.bcr_ratio
+                                    ));
+                                }
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Export Mitigation CSV").clicked() {
+                                        let p = Path::new("exports/ffe_mitigation_bcr_portfolio.csv");
+                                        match mplan.export_csv_path(p) {
+                                            Ok(bytes) => self.set_io_ok(format!(
+                                                "Exported FFE mitigation BCR CSV ({bytes} B) -> {}",
+                                                p.display()
+                                            )),
+                                            Err(e) => self.set_io_err(format!(
+                                                "FFE mitigation CSV failed: {e}"
+                                            )),
+                                        }
+                                    }
+                                    if ui.small_button("Export Mitigation JSON").clicked() {
+                                        let p = Path::new("exports/ffe_mitigation_bcr_portfolio.json");
+                                        match mplan.export_json_path(p) {
+                                            Ok(bytes) => self.set_io_ok(format!(
+                                                "Exported FFE mitigation BCR JSON ({bytes} B) -> {}",
+                                                p.display()
+                                            )),
+                                            Err(e) => self.set_io_err(format!(
+                                                "FFE mitigation JSON failed: {e}"
+                                            )),
                                         }
                                     }
                                 });

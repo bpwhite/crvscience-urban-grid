@@ -28,6 +28,9 @@
 # Run full workspace unit & headless validation suite
 cargo test --workspace --release
 
+# Run Scawthorn / Hazus Fire-Following-Earthquake (FFE) MC with AWSS Cistern, AGSV Valve, PWSS Hose Tender & Firebreak BCR Portfolio Optimizer
+cargo run --release -- ffe --scenario riverfront-bridges --mw 7.5 --wind-mps 10.0 --mitigation-budget-m 6.0 --cisterns 6 --pwss-units 3 --mitigation-csv-out exports/ffe_mitigation_bcr_portfolio.csv --mitigation-json-out exports/ffe_mitigation_bcr_portfolio.json
+
 # Run post-earthquake emergency shelters MC with Clean-Air Shelter Retrofit BCR Portfolio Optimizer (HEPA, MERV-13, 72h microgrids, ATC-20)
 cargo run --release -- shelters --scenario riverfront-bridges --filtration merv8 --mw 7.6 --retrofit-budget-m 3.5 --hepa-units 60 --mobile-generators 3 --retrofit-csv-out exports/shelter_clean_air_retrofit_bcr.csv --retrofit-json-out exports/shelter_clean_air_retrofit_bcr.json
 
@@ -60,7 +63,8 @@ Core CLI subcommands: `gui`, `tui`, `simulate`, `compare`, `batch`, `resilience-
 
 ## Scientific Accuracy & Validation Metrics
 
-- **Workspace Verification**: `cargo test --workspace --release` (`75 passed; 0 failed`: `60` `ug-core` unit tests, `3` `headless_validation` benchmarks, `12` `ug-app` unit/GUI tests; `#![forbid(unsafe_code)]` core with `0` non-test `.unwrap()` calls).
+- **Workspace Verification**: `cargo test --workspace --release` (`77 passed; 0 failed`: `62` `ug-core` unit tests, `3` `headless_validation` benchmarks, `12` `ug-app` unit/GUI tests; `#![forbid(unsafe_code)]` core with `0` non-test `.unwrap()` calls).
+- **FFE Mitigation BCR Portfolio Optimizer (`ffe_conflagration.rs`, `FFE Conflagration` & `Ctrl+K`)**: `optimize_ffe_mitigation_portfolio` solves a budget-, cistern-, and PWSS-constrained marginal-`BCR` portfolio across 75k-gal buried `AWSS` seismic fire cisterns, `ASCE 25-16` automatic gas shutoff valves (`AGSV`), 5-inch `LDH` `PWSS` hose tenders, and Class-A cladding/parapet firebreaks coupled to Hamada directional downwind exposure and `< 20 psi` dry-hydrant risk, wired to `ffe --mitigation-budget-m --cisterns --pwss-units --mitigation-csv-out --mitigation-json-out`, the GUI **FFE Conflagration** panel, and `Ctrl+K`.
 - **Clean-Air Shelter Retrofit BCR Portfolio Optimizer (`emergency_shelters.rs`, `Clean-Air Shelters` & `Ctrl+K`)**: `optimize_shelter_clean_air_retrofit_plan` solves a budget-, HEPA-unit-, and generator-constrained Benefit-Cost Ratio (`BCR`) portfolio across Portable `HEPA` banks, `MERV-13` HVAC + airlock retrofits, 72-hour backup microgrids, and `ATC-20` seismic bracing to project `ASHRAE 44` indoor `PM2.5` cuts, clean-air compliance lift, gained usable cots, and WHO 2021 / Reid-Aguilera avoided acute smoke-attributable respiratory ED visits, wired to `shelters --retrofit-budget-m --hepa-units --mobile-generators --retrofit-csv-out --retrofit-json-out`, the GUI **Clean-Air Shelters** panel, and `Ctrl+K`.
 - **ASPR/DMAT ACS Surge-Bed & Inter-Hospital Transfer Optimizer (`hospital_surge.rs`, `ED Surge` & `Ctrl+K`)**: `optimize_hospital_surge_transfers_and_acs` couples greedy marginal-benefit `DMAT`/`ACS` tent-bed allocation with spatial-network inter-hospital load-balancing ambulance transfers to project Red/Burn ED wait reduction, Golden-Hour survival lift, and estimated lives saved, wired to `surge --acs-beds --transfer-ambulances --acs-csv-out --transfer-csv-out --plan-json-out`, the GUI **ED Surge** panel, and `Ctrl+K`.
 - **Seismic Retrofit BCR & Repair Crew Scheduler (`seismic_mc.rs`, `Seismic MC` & `Ctrl+K`)**: `optimize_seismic_retrofit_and_crew_schedule` ranks unretrofitted bridges by Benefit-Cost Ratio (`BCR`) under a capital budget (`$M`) to project Bruneau 90-day Resilience Index (`R90`) gains and schedules parallel heavy bridge-repair crews via Weighted Smith's Rule (`w_i / p_i`) vs. FIFO, wired to `seismic-mc --retrofit-budget-m --repair-crews --retrofit-csv-out --retrofit-json-out`, the GUI **Seismic MC** panel, and `Ctrl+K`.

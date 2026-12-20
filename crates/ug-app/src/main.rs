@@ -51,9 +51,11 @@ use ug_core::{
     ResupplyDispatchPolicy,
     TelecomBackupPowerStandard, TransitDispatchStrategy, TransitEvacuationConfig,
     WarningMobilizationConfig,
-    EvacuationStagingStrategy, FfeConfig, FfeIgnitionModel, ShelterSitingAndRoutingPolicy,
+    EvacuationStagingStrategy, FfeConfig, FfeIgnitionModel, FfeMitigationPortfolioConfig,
+    ShelterSitingAndRoutingPolicy,
     HospitalSurgeConfig, HospitalTransferAcsConfig, MedevacAvionicsRegime,
-    optimize_hospital_surge_transfers_and_acs, optimize_shelter_clean_air_retrofit_plan,
+    optimize_ffe_mitigation_portfolio, optimize_hospital_surge_transfers_and_acs,
+    optimize_shelter_clean_air_retrofit_plan,
     PipelineFragilityLaw, PlumePhysicsParams, ResilienceStressConfig, RoadNetwork,
     RotorcraftAirframeClass, SeismicRetrofitConfig, SeismicScenarioConfig,
     ShelterRetrofitPlanConfig, SimulationWorld, SitingObjectiveModel, UtilityGridsConfig,
@@ -637,6 +639,19 @@ enum Commands {
         gas_shutoff_pct: f64,
         #[arg(long, default_value_t = false)]
         backup_power: bool,
+        /// Optional capital budget ($M) for FFE Mitigation BCR Portfolio Optimizer (AWSS cisterns, AGSV, PWSS, firebreaks)
+        #[arg(long)]
+        mitigation_budget_m: Option<f64>,
+        /// Maximum buried 75k-gal AWSS seismic fire cisterns in FFE mitigation portfolio
+        #[arg(long, default_value_t = 6)]
+        cisterns: usize,
+        /// Maximum mobile 5-in LDH PWSS hose-tender units in FFE mitigation portfolio
+        #[arg(long, default_value_t = 3)]
+        pwss_units: usize,
+        #[arg(long)]
+        mitigation_csv_out: Option<PathBuf>,
+        #[arg(long)]
+        mitigation_json_out: Option<PathBuf>,
         #[arg(long)]
         csv_out: Option<PathBuf>,
         #[arg(long)]
@@ -2303,6 +2318,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cistern_pct,
             gas_shutoff_pct,
             backup_power,
+            mitigation_budget_m,
+            cisterns,
+            pwss_units,
+            mitigation_csv_out,
+            mitigation_json_out,
             csv_out,
             json_out,
         } => {
@@ -2378,6 +2398,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 fs::write(jout, serde_json::to_string_pretty(&rep)?)?;
+            }
+            if mitigation_budget_m.is_some()
+                || mitigation_csv_out.is_some()
+                || mitigation_json_out.is_some()
+            {
+                let mcfg = FfeMitigationPortfolioConfig {
+                    capital_budget_musd: mitigation_budget_m.unwrap_or(6.0),
+                    max_cisterns: cisterns,
+                    max_pwss_units: pwss_units,
+                    ..FfeMitigationPortfolioConfig::default()
+                };
+                let mplan = optimize_ffe_mitigation_portfolio(&rep, &mcfg);
+                println!(
+                    "  Mitigation BCR   : Spent=${:.2}M/${:.2}M ({} actions: {} cisterns, {} PWSS, {} AGSV, {} firebreaks) | Portfolio BCR={:.2}x (Net=${:.2}M)",
+                    mplan.budget_spent_musd,
+                    mcfg.capital_budget_musd,
+                    mplan.selected_interventions_count,
+                    mplan.cisterns_deployed,
+                    mplan.pwss_units_deployed,
+                    mplan.agsv_clusters_deployed,
+                    mplan.firebreaks_deployed,
+                    mplan.portfolio_bcr,
+                    mplan.net_benefit_musd
+                );
+                println!(
+                    "  Post-Mitigation  : E[Loss]=${:.2}M -> ${:.2}M (-${:.2}M) | E[Burn]={:.2} -> {:.2} parcels | DryHyd={:.1}% -> {:.1}% | Displ={:.0} -> {:.0}",
+                    mplan.baseline_expected_fire_loss_musd,
+                    mplan.post_expected_fire_loss_musd,
+                    mplan.total_avoided_fire_loss_musd,
+                    mplan.baseline_expected_burned_parcels,
+                    mplan.post_expected_burned_parcels,
+                    mplan.baseline_dry_hydrant_parcels_pct,
+                    mplan.post_dry_hydrant_parcels_pct,
+                    mplan.baseline_expected_displaced_res,
+                    mplan.post_expected_displaced_res
+                );
+                for r in mplan.rows.iter().filter(|r| r.selected).take(6) {
+                    println!(
+                        "    #{} Parcel #{} ({:?}) [{}] | Capex=${:.2}M | Avoided=${:.2}M (-{:.2} parcels, -{:.1}pp dry) | BCR={:.2}x",
+                        r.rank,
+                        r.parcel_id,
+                        r.zone_code,
+                        r.intervention.short_label(),
+                        r.capex_musd,
+                        r.avoided_fire_loss_musd,
+                        r.avoided_burned_parcels,
+                        r.dry_hydrant_drop_pp,
+                        r.bcr_ratio
+                    );
+                }
+                if let Some(mcout) = mitigation_csv_out {
+                    let bytes = mplan.export_csv_path(&mcout)?;
+                    println!(
+                        "Exported FFE mitigation BCR portfolio CSV ({bytes} bytes) -> {:?}",
+                        mcout
+                    );
+                }
+                if let Some(mjout) = mitigation_json_out {
+                    let bytes = mplan.export_json_path(&mjout)?;
+                    println!(
+                        "Exported FFE mitigation BCR portfolio JSON ({bytes} bytes) -> {:?}",
+                        mjout
+                    );
+                }
             }
         }
         Commands::Surge {
